@@ -113,3 +113,44 @@ KT=/path/to/kernel_tree ./src/build.sh --pack   # 需要该树的 Module.symvers
   但**首次使用仍建议人在旁边观察一个完整充电周期**。
 - 内核钩子若不匹配，只会退化为纯用户态控制，不会阻塞充电。
 - 上游 GPL-2.0 许可与免责声明对本仓库继续有效（见 `LICENSE`）。
+
+## 5. 实机验证记录（2026-12-07，Shizuku/root 只读探测 + 模块试加载）
+
+**环境探测**
+
+| 项目 | 实测值 |
+|---|---|
+| `uname -r` | `6.6.118-android15-8-gb1422e39c313-abogki552867473-4k`（与 vermagic 目标一致） |
+| `ro.product.model` / `ro.board.platform` | `RMX6699` / `sun` |
+| `/sys/devices/virtual/oplus_chg/` | `battery common usb wireless` ✓ |
+| `/sys/class/oplus_chg/common/` | `plc`（`status=2`）、`cpa_power`（100000 mW）、`adapter_power`（100000 mW）✓ |
+| `battery_log` | `charge_type=15`（UFCS 在充）、`vbat_mv=4213`（单芯口径）、**`fv_mv=4470`** |
+| `ADAPTER_IMAX_VOTER` | `9100`（100W 头） |
+| 电池容量 | `charge_full_design=7000000`（7000 mAh），`battery_type=graphite_s24p` |
+| 热区 | `shell_back` = `thermal_zone61`，`emul_temp` 存在 ✓ |
+| 内核配置 | `CONFIG_MODVERSIONS=y`、`CONFIG_KPROBES=y`、`CONFIG_MODULE_SIG=y` 但 **`CONFIG_MODULE_SIG_FORCE` 未开** |
+
+**`cvchg.ko` 试加载（改完 vermagic 后）**
+
+```
+insmod /data/local/tmp/cvchg.ko  →  rc=0
+cvchg 45056 0 - Live (O)
+
+cvchg: anchor ok get_data=... desc_off=0x378
+cvchg: puc kprobe @ ... (src=1 desc_off=0x378, hook=0 vbat=4570)
+cvchg: vote kprobe @ ... (full_hook=0)
+cvchg: warm ufcs_mon @ ... (nh=0xc24 def=0xbe4 delta=0x40)
+cvchg: warm ufcs_gw  @ ... (nh=0x5e4 def=0x5a4)
+cvchg: warm pps_mon  @ ... (nh=0x7ec def=0x7a8 delta=0x44)
+cvchg: warm pps_ac   @ ...
+cvchg: pdo kprobe @ ... (+0x1c8, ready=x24+0x0 online=x19+0x2a50 exit=7)
+cvchg: ready (puc=1 vote=1 warm_ufcs=1/1 warm_pps=1/1 pdo=1) —— 默认全关
+```
+
+结论：本机内核的导出符号 CRC 与 `struct module` 布局跟上游编译树一致，
+**四个钩子（puc 阶梯 / vote 满充票 / warm 温区 / pdo 自愈）全部注册成功**，
+`rmmod cvchg` 也能干净卸载（`/sys/module/cvchg` 无残留）。
+所以本机不会出现 2.3 里说的 `KO_FAIL` 退化路径，钩子功能完整可用。
+
+**按实测值推算的校准结果**：`fv_mv=4470 → SETPOINT=4530 / PPS=4520 / FAILSAFE=4545`
+（`+60 mV`，与上游 `4500 → 4560` 同一量级），首次开机会自动写入 `cvchg.conf`。

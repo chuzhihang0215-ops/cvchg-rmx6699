@@ -3,6 +3,7 @@
 - **当前版本**：`v1.25.0-rmx6699`（`versionCode=100`）
 - **适用环境**：realme `RMX6699`（ColorOS 17 / Android 17 / 内核 `6.6.118-android15-8`）+ KernelSU；上游一加 13（`PJZ110`）同样可用
 - **本机适配**：首次开机按原厂 `fv_mv` 自动校准恒压阈值，平台自检不通过则不接管；详见 [../../docs/ADAPT-rmx6699.md](../../docs/ADAPT-rmx6699.md)
+- **实机验证**：在 RMX6699 上 `insmod cvchg.ko` 返回 0，puc/vote/warm/pdo 四个钩子全部 ready，`rmmod` 无残留
 - **工作原理**：用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 轻量辅助模块 `cvchg.ko`，不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
 
 ---
