@@ -137,8 +137,15 @@ dev_calibrate() {
 
 # 入口：识别 + 自检 + 校准。返回 1 表示本机不具备接管条件（调用方应安全退出）
 device_bootstrap() {
+    local try=0
     dev_detect
     dev_log "DEVICE profile=${DEV_PROFILE:-?} model=${DEV_MODEL:-?} device=${DEV_DEVICE:-?} rom=${DEV_ROM:-?} soc=${DEV_SOC:-?} kernel=${DEV_KREL:-?}"
+    # 开机早期节点可能还没就绪：最多重试 5 次（间隔 2s），避免误判为不支持机型
+    while [ "$try" -lt 5 ]; do
+        dev_platform_check && break
+        try=$((try + 1))
+        [ "$try" -lt 5 ] && sleep 2
+    done
     if ! dev_platform_check; then
         dev_log "DEVICE_CHECK_FAIL ${DEV_MSG:-unknown}"
         return 1
