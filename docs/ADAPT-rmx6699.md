@@ -152,5 +152,16 @@ cvchg: ready (puc=1 vote=1 warm_ufcs=1/1 warm_pps=1/1 pdo=1) —— 默认全关
 `rmmod cvchg` 也能干净卸载（`/sys/module/cvchg` 无残留）。
 所以本机不会出现 2.3 里说的 `KO_FAIL` 退化路径，钩子功能完整可用。
 
-**按实测值推算的校准结果**：`fv_mv=4470 → SETPOINT=4530 / PPS=4520 / FAILSAFE=4545`
-（`+60 mV`，与上游 `4500 → 4560` 同一量级），首次开机会自动写入 `cvchg.conf`。
+**实机跑一遍校准逻辑**（把模块解包到 `/data/local/tmp`，用设备自带 mksh 直接执行 `device_bootstrap`）：
+
+```
+DEVICE profile=realme_rmx6699 model=RMX6699 device=RE6400L1 rom=V17.0.0 soc=sun kernel=6.6.118-android15-8-...-4k
+DEVICE_CHECK_OK votables/battery_log/usb_online all present
+CALIB profile=realme_rmx6699 fv=4470 setpoint=4530 pps=4520 wanderr=4470 stop=4500 voltmax=4535 hardred=4540 failsafe=4545 (raise=+60mV)
+```
+
+即本机首次开机会把阈值写成 `SETPOINT/FV_TARGET/VBAT_CV_ONLY=4530`、`PPS_SETPOINT=4520`、
+`WARN_ZONE=4470`、`STOP_ZONE=4500`、`VOLT_MAX=4535`、`HARD_RED=4540`、`FAILSAFE=4545`
+（仍是 `+60 mV`，与上游 `4500 → 4560` 同一量级，且低于上游 4575 的红线）。
+
+另外，模块里 8 个 shell 脚本都在设备自带 `MIRBSD KSH R59` 下过了 `sh -n` 语法检查。
