@@ -1,0 +1,76 @@
+name: build-cvchg-rmx6699
+
+# 只跑打包链路：cvchg.ko 用仓库自带预编译产物 + vermagic 打补丁到本机内核，
+# charger_wait 用预编译静态二进制；不下载内核树、不在 CI 里编译内核模块。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      kernel_release:
+        description: '目标内核 release（uname -r）'
+        required: true
+        default: '6.6.118-android15-8-gb1422e39c313-abogki552867473-4k'
+      vermagic_flags:
+        description: 'vermagic 尾部标志（留空=沿用 ko 原值）'
+        required: false
+        default: ''
+
+env:
+  KERNEL_RELEASE: ${{ github.event.inputs.kernel_release || '6.6.118-android15-8-gb1422e39c313-abogki552867473-4k' }}
+  VERMAGIC_FLAGS: ${{ github.event.inputs.vermagic_flags || '' }}
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装打包依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zip binutils mksh python3-pyelftools
+          python3 -c "import elftools; print('pyelftools ok')"
+
+      - name: 改写 cvchg.ko vermagic 到本机内核
+        run: |
+          set -e
+          echo "target kernel release: $KERNEL_RELEASE"
+          if [ -n "$VERMAGIC_FLAGS" ]; then
+            python3 src/patch_vermagic.py --release "$KERNEL_RELEASE" --flags "$VERMAGIC_FLAGS" \
+              产物/cvchg.ko 产物/cvchg/bin/cvchg.ko
+          else
+            python3 src/patch_vermagic.py --release "$KERNEL_RELEASE" \
+              产物/cvchg.ko 产物/cvchg/bin/cvchg.ko
+          fi
+          cmp -s 产物/cvchg.ko 产物/cvchg/bin/cvchg.ko
+
+      - name: 校验预编译二进制
+        run: |
+          set -e
+          file 产物/cvchg/bin/charger_wait 产物/cvchg/bin/cvchg.ko
+          python3 - <<'PY'
+          import subprocess, sys
+          out = subprocess.run(["readelf","-h","产物/cvchg/bin/charger_wait"],capture_output=True,text=True).stdout
+          print(out)
+          if "AArch64" not in out: sys.exit("charger_wait 不是 aarch64")
+          PY
+
+      - name: 打包模块 zip（含全部门禁）
+        run: ./src/build.sh --pack-only
+
+      - name: 产物信息
+        run: |
+          set -e
+          ZIP=$(ls 产物/cvchg-*.zip | head -1)
+          echo "ZIP=$ZIP"
+          unzip -l "$ZIP"
+          sha256sum "$ZIP" | tee 产物/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cvchg-rmx6699-module
+          path: |
+            产物/cvchg-*.zip
+            产物/SHA256SUMS.txt
+          if-no-files-found: error

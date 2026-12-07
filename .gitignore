@@ -1,0 +1,28 @@
+# git baseline for 充电加速 (source / reports / small artifacts)
+# Large data, work dirs, external material — kept in the archive instead.
+/OTA提取/
+/归档/
+/.archive*/
+
+# 数据: ignore large raw data, keep the adapter capture evidence
+/数据/*
+!/数据/adapter-capture-20261017/
+!/数据/adapter-capture-20261017/**
+
+# build dirs / caches
+/build/
+/脚本/__pycache__/
+**/__pycache__/
+*.pyc
+
+# large binary evidence (kept in the archive)
+
+# OS
+.DS_Store
+
+# 设备提取物与社区参考资料：本地保留、不入库（镜像本机都有）
+/社区技术路线参考/
+/.dedup-trash/
+
+# 打包产物（构建时生成，不入库）
+产物/*.zip

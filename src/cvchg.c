@@ -1,0 +1,1920 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * cvchg 内核辅助模块 —— 一加13 多协议恒压充电
+ *
+ * 四个运行期可逆机制（都在厂商驱动 oplus_chg_v2.ko 内，零硬编码偏移、停用/卸载原子还原）：
+ *
+ *  A) 阶梯末档改写 kprobe（puc_strategy_get_data 的 v2 实现）
+ *     把三方 PPS/UFCS 充电曲线末档的 target_vbat 从 4500mV 抬到 ladder_vbat(默认 4570)，
+ *     避免策略在 4500 就 curve exit 掉回 5V。
+ *     ∵ 该函数有两份同名 LOCAL 实现、且 delta/结构偏移每个小版本都不同，
+ *     故用「puc2_strategy_register 锚点自定位 + 指纹校验」在加载时动态解析，而非硬编码。
+ *
+ *  B) 满充票拦截 kprobe（vote）
+ *     仅针对 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW 四条 votable，
+ *     将 CHG_FULL_VOTER（en->0）及 CHG_FULL_COOL_VOTER / CHG_FULL_WARM_VOTER（en->0, val->0）
+ *     撤票，阻止内核"低电流误判满充"及 WARM 4130mV 满充锁死导致 PPS/UFCS 退 5V，
+ *     同时绝不误伤 CHG_DISABLE / VOOC_DISABLE 及 BATT_TEMP/BTB_TEMP/IBAT_OVER 等安全 voter。
+ *
+ *  C) WARM 温区门槛运行期改写（warm_hook，固定 44.0℃ -> 50.0℃）
+ *     跨 C15~C17 动态扫描 oplus_ufcs_monitor_work / oplus_pps_monitor_work 中的 ±1.0℃ 滞回
+ *     指纹（ldr + add/sub #10 + str）与 default 回写指纹，定位堆上 default_*_normal_high_temp
+ *     与 *_normal_high_temp（并辅以 gauge_update_work / pps_charge_allow_check 覆盖 5V 冷插电
+ *     重入检查）；写前四重连续值域指纹校验（强校验 over_high > 500 保留原厂 51.0℃+ 过温保护），
+ *     消除 44.5℃ SWITCH_TEMP_RANGE 强退与 43.0℃ BATT_TEMP_VOTER 重入锁死；warm_hook=0 或
+ *     rmmod 时持锁原子写回原值 440。
+ *
+ *  D) UFCS ADSP PDO 就绪位死锁自愈（pdo_hook）
+ *     原厂 oplus_chg_adsp_ufcs_pdo_set 先同步阻塞发送 battery_chg_write，返回后才将
+ *     bcdev->ufcs_power_ready 清 0；一旦 ADSP 先行回推 msg_id=0x70 或对同档请求秒回/略过，
+ *     该字节将被反写覆盖为 0 且 740ms 超时后永不复位，导致 UFCS 电流永久冻结直到 CV 过压掉 5V。
+ *     跨 C15~C17 零硬编码动态扫描 oplus_chg_adsp_ufcs_pdo_set（8/8 实机镜像验证），在唯一
+ *     return -1 指令（mov w0, #-1）处挂 kprobe：仅当 USB 在线、未置 exit_flag 且
+ *     ufcs_power_ready 确为 0（排除 battery_chg_write 写失败路径）时将其复位为 1，
+ *     使下一拍 current_work（~200ms 后）立即恢复 PDO 调流，零断充、零 5V 掉落。
+ *
+ * 历史：v1.6.x 之前的 LCF kretprobe（__lcf_strategy_get_data）已于 v1.7.0 移除 ——
+ * 实测 full_hook 完全覆盖其作用（LCF 关闭 + full_hook 开启，3%→100% 零掉压）。
+ */
+#include <linux/atomic.h>
+#include <linux/irqflags.h>
+#include <linux/kernel.h>
+#include <linux/kprobes.h>
+#include <linux/module.h>
+#include <linux/moduleparam.h>
+#include <linux/types.h>
+
+/* 手写 itoa：只读参数的格式化，避免引入 scnprintf 的未导出符号 */
+static int int_str(char *buf, int v)
+{
+	char rev[12];
+	unsigned int u;
+	int n = 0, r = 0, i;
+
+	if (v < 0) {
+		buf[n++] = '-';
+		u = 0U - (unsigned int)v;
+	} else {
+		u = (unsigned int)v;
+	}
+
+	if (u == 0U) {
+		buf[n++] = '0';
+		return n;
+	}
+
+	while (u > 0U) {
+		rev[r++] = '0' + (u % 10U);
+		u /= 10U;
+	}
+	for (i = r - 1; i >= 0; i--)
+		buf[n++] = rev[i];
+
+	return n;
+}
+
+static void puc_restore_all(void);
+
+/* ============================================================================
+ * 满充投票屏蔽（full_hook）—— 把第三方 PPS / UFCS 的"满充退出"推迟到 4560mV
+ *
+ * 背景（见 报告/CI、BF）：
+ *   - PPS 满充判定内联在 oplus_pps_monitor_work，读 pps_full_*（cool/normal_sw=4500、
+ *     normal_hw=4540、warm=4130），去抖后向 PPS_DISABLE 投 CHG_FULL_VOTER=1，
+ *     并向 PPS_NOT_ALLOW 投 CHG_FULL_COOL_VOTER；这两票是"退出 PPS"的两道门。
+ *   - UFCS 满充判定在 oplus_ufcs_monitor_work（三方组 4500/4500/4540，原厂组 4600/4600/4610，
+ *     warm 4130），同样投 UFCS_DISABLE 的 CHG_FULL_VOTER。
+ *   - 这些阈值只在 probe 时解析进 chip 字段，运行期没有 sysfs 回写口；用户态 force 会
+ *     压掉整条 votable 的全部 voter（含安全保护），不可用于常驻。
+ *
+ * 注入点：vote(votable, client_name, en, val)（oplus_chg_v2 的 LOCAL 符号，kallsyms 可见）
+ *   双重白名单过滤：
+ *     1) votable->name 严格限定为 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW；
+ *     2) client 为 CHG_FULL_VOTER 时，将入参 en(x2) 置 0（撤票）；
+ *        client 为 CHG_FULL_COOL_VOTER 或 CHG_FULL_WARM_VOTER 时，将入参 en(x2) 置 0 且清 val(x3)=0；
+ *        真机实测确认 PPS_NOT_ALLOW 与 UFCS_NOT_ALLOW 均为 type=Min，清 en=0 撤票可避免保留
+ *        en=1,val=0 时经 Min 聚合屏蔽 BTB_TEMP_OVER / BATT_TEMP 等同 votable 安全票。
+ *   ⇒ 注意：刻意不拦截 UFCS_DISABLE 的 SWITCH_TEMP_RANGE（反汇编证实其切入时已将状态置 0x13 且
+ *     将温区索引清 0，强拦会卡死在 0x13 每 500ms 重复下发 4000mA PDO + msleep(200)；放行后
+ *     oplus_ufcs_switch_check_work 会在 ~2s 内自清并重入，而 CHG_FULL_WARM_VOTER 已拦截，
+ *     配合 puc_pre 抬高 strategy_temp_warm 末档 4130->4570mV 即可跨 44.5℃ 稳跑 9V）。
+ *   ⇒ 其余 votable（CHG_DISABLE / VOOC_DISABLE 等）及同 votable 内其余安全 voter
+ *     （IBAT_OVER/BATT_TEMP/BTB_TEMP/CP_OFFLINE/NO_DATA/TIMEOUT…）全部保持原样。
+ *
+ * fail-safe：
+ *   - 默认 full_hook=0，仅由用户态 cvchg.sh 在 ENGAGE 接管期显式置 1；
+ *   - 若指针不合法（NULL / 非内核空间 / ERR_PTR），只累加 full_seen、不修改任何寄存器；
+ *   - 真正的电压收口与温度保护由用户态 cvchg.sh 负责（FAILSAFE 及 FULL_HOOK_MAX_TEMP 默认 50.0℃、
+ *     切协议/释放/退出时均立即将 full_hook 置 0 交还内核）。
+ * ==========================================================================*/
+static bool full_hook;
+module_param(full_hook, bool, 0644);
+MODULE_PARM_DESC(full_hook, "1 = suppress CHG_FULL / CHG_FULL_COOL / CHG_FULL_WARM on PPS/UFCS votables (default 0)");
+
+static bool full_debug;
+module_param(full_debug, bool, 0644);
+MODULE_PARM_DESC(full_debug, "1 = verbose kmsg for full_hook");
+
+static atomic_t full_seen    = ATOMIC_INIT(0); /* vote() 被调用次数 */
+static atomic_t full_blocked = ATOMIC_INIT(0); /* 实际改写次数 */
+
+#define KADDR_MIN 0xffff000000000000UL
+#define KADDR_MAX ((unsigned long)-4095UL)
+
+/* 统一内核指针校验：排除 NULL、用户态/非规范地址以及 ERR_PTR(-4095..-1) */
+static inline bool kaddr_valid(unsigned long p)
+{
+	return p >= KADDR_MIN && p < KADDR_MAX;
+}
+
+static bool kname_eq(const char *p, const char *lit, int len)
+{
+	int i;
+	char c;
+
+	if (!kaddr_valid((unsigned long)p))
+		return false;
+	for (i = 0; i < len; i++) {
+		c = READ_ONCE(p[i]);
+		if (c != lit[i])
+			return false;
+	}
+	return true;
+}
+
+/* 前置声明：字节读取助手（定义在文件后半部） */
+static int puc_rd(void *dst, const void *src, size_t n);
+static unsigned long puc_rd_u64(const void *src);
+static u32 puc_rd_u32(const void *src);
+
+/* 严格校验 votable->name，仅放行 PPS_DISABLE / PPS_NOT_ALLOW / UFCS_DISABLE / UFCS_NOT_ALLOW */
+static bool vote_target_votable(unsigned long votable)
+{
+	unsigned long name_ptr;
+
+	if (!kaddr_valid(votable) || (votable & 7))
+		return false;
+	/* votable->name 在 +0x0（见 oplus_chg_v2 votable_name(): ldr x0, [x0]）*/
+	name_ptr = puc_rd_u64((const void *)votable);
+	if (!kaddr_valid(name_ptr))
+		return false;
+	return kname_eq((const char *)name_ptr, "PPS_DISABLE", 12) ||
+	       kname_eq((const char *)name_ptr, "PPS_NOT_ALLOW", 14) ||
+	       kname_eq((const char *)name_ptr, "UFCS_DISABLE", 13) ||
+	       kname_eq((const char *)name_ptr, "UFCS_NOT_ALLOW", 15);
+}
+
+#ifdef CVCHG_ENABLE_UFCS_PROBE
+/* ============================================================================
+ * 调试专用只读探针（默认编译宏关闭，需显式 -DCVCHG_ENABLE_UFCS_PROBE 启用）：
+ * 确认 UFCS 电流上限的三处落点关系：
+ *   chip+0xf1c  = votable MIN 聚合结果（oplus_ufcs_curr_vote_callback 写入）
+ *   chip+0xbd4  = MAX_VOTER 的初值来源（本机 9100，来自 DT）
+ *   chip+0x101c = ufcs_pr_set_pdo 二次夹断后的实际 PDO 电流
+ * 只读、不改任何值。写 ufcs_probe=1 生效，值变化时才打印（上限 400 条）。
+ * ==========================================================================*/
+static bool ufcs_probe;
+module_param(ufcs_probe, bool, 0644);
+MODULE_PARM_DESC(ufcs_probe, "1 = dump UFCS_CURR vote + chip{f1c,bd4,pdo} (read-only, debug build)");
+
+static atomic_t ufcs_dumps = ATOMIC_INIT(0);
+static u32 ufcs_lf1c, ufcs_lbd4, ufcs_lpdo;
+
+static void ufcs_probe_vote(unsigned long votable, const char *client, u32 en, u32 val)
+{
+	unsigned long name_ptr, chip;
+	u32 f1c, bd4, pdo;
+
+	if (!kaddr_valid(votable) || (votable & 7))
+		return;
+	/* votable->name 在 +0x0，严格匹配完整字符串 "UFCS_CURR" */
+	name_ptr = puc_rd_u64((const void *)votable);
+	if (!kname_eq((const char *)name_ptr, "UFCS_CURR", 10))
+		return;
+	chip = puc_rd_u64((const void *)(votable + 0x168));
+	if (!kaddr_valid(chip) || (chip & 7))
+		return;
+	f1c = puc_rd_u32((const void *)(chip + 0xf1c));
+	bd4 = puc_rd_u32((const void *)(chip + 0xbd4));
+	pdo = puc_rd_u32((const void *)(chip + 0x101c));
+	if (f1c == READ_ONCE(ufcs_lf1c) &&
+	    bd4 == READ_ONCE(ufcs_lbd4) &&
+	    pdo == READ_ONCE(ufcs_lpdo))
+		return;
+	WRITE_ONCE(ufcs_lf1c, f1c);
+	WRITE_ONCE(ufcs_lbd4, bd4);
+	WRITE_ONCE(ufcs_lpdo, pdo);
+	if (atomic_inc_return(&ufcs_dumps) > 400)
+		return;
+	pr_info("cvchg: UFCS_CURR vote cli=%s en=%u val=%u | f1c=%u bd4=%u pdo=%u\n",
+		kaddr_valid((unsigned long)client) ? client : "?",
+		en, val, f1c, bd4, pdo);
+}
+#endif /* CVCHG_ENABLE_UFCS_PROBE */
+
+static int vote_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	const char *client = (const char *)regs->regs[1];	/* x1 = client name */
+	unsigned long votable = (unsigned long)regs->regs[0];	/* x0 = votable */
+
+#ifdef CVCHG_ENABLE_UFCS_PROBE
+	if (READ_ONCE(ufcs_probe))
+		ufcs_probe_vote(votable, client, (u32)regs->regs[2], (u32)regs->regs[3]);
+#endif
+
+	if (!READ_ONCE(full_hook))
+		return 0;
+
+	atomic_inc(&full_seen);
+
+	if (kname_eq(client, "CHG_FULL_VOTER", 15)) {
+		if (((u32)regs->regs[2] & 1u) && vote_target_votable(votable)) {
+			regs->regs[2] = 0;			/* en = 0 */
+			atomic_inc(&full_blocked);
+			if (READ_ONCE(full_debug))
+				pr_info("cvchg: block CHG_FULL_VOTER (en->0)\n");
+		}
+		return 0;
+	}
+
+	if (kname_eq(client, "CHG_FULL_COOL_VOTER", 20)) {
+		if (((u32)regs->regs[2] & 1u) && vote_target_votable(votable)) {
+			regs->regs[2] = 0;			/* en = 0（明确撤票，防 VOTE_MIN 副效应）*/
+			regs->regs[3] = 0;			/* val = 0（同步清值）*/
+			atomic_inc(&full_blocked);
+			if (READ_ONCE(full_debug))
+				pr_info("cvchg: block CHG_FULL_COOL_VOTER (en->0 val->0)\n");
+		}
+		return 0;
+	}
+
+	if (kname_eq(client, "CHG_FULL_WARM_VOTER", 20)) {
+		if (((u32)regs->regs[2] & 1u) && vote_target_votable(votable)) {
+			regs->regs[2] = 0;			/* en = 0（明确撤票，防 44.5℃ 锁死 UFCS_NOT_ALLOW）*/
+			regs->regs[3] = 0;			/* val = 0（同步清值）*/
+			atomic_inc(&full_blocked);
+			if (READ_ONCE(full_debug))
+				pr_info("cvchg: block CHG_FULL_WARM_VOTER (en->0 val->0)\n");
+		}
+	}
+	return 0;
+}
+
+static struct kprobe vote_kp = {
+	.symbol_name = "vote",
+	.pre_handler = vote_pre,
+};
+
+static bool vote_kp_ok;
+
+static int full_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	n += int_str(buf + n, atomic_read(&full_seen));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&full_blocked));
+	buf[n++] = ' ';
+	n += int_str(buf + n, vote_kp_ok ? 1 : 0);
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops full_stat_ops = { .get = full_stat_get };
+module_param_cb(full_stat, &full_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
+
+/* ============================================================================
+ * 阶梯表运行期改写参数（见下方 puc_kp）
+ *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 cvchg.sh 在 ENGAGE 后开启）
+ *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；强制校验 4400..4600）
+ *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
+ * ==========================================================================*/
+static int puc_hook_set(const char *val, const struct kernel_param *kp);
+static int puc_hook_get(char *buf, const struct kernel_param *kp);
+static const struct kernel_param_ops puc_hook_ops = { .set = puc_hook_set, .get = puc_hook_get };
+static int ladder_hook;   /* 0/1 */
+module_param_cb(ladder_hook, &puc_hook_ops, &ladder_hook, 0644);
+MODULE_PARM_DESC(ladder_hook, "1 = allow last-row target_vbat rewrite; 0 = disable and restore (default 0)");
+
+static int ladder_vbat = 4570;
+
+static int ladder_vbat_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v < 4400 || v > 4600)
+		return -EINVAL;
+	WRITE_ONCE(ladder_vbat, v);
+	return 0;
+}
+
+static int ladder_vbat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, READ_ONCE(ladder_vbat));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops ladder_vbat_ops = {
+	.set = ladder_vbat_set,
+	.get = ladder_vbat_get,
+};
+module_param_cb(ladder_vbat, &ladder_vbat_ops, &ladder_vbat, 0644);
+MODULE_PARM_DESC(ladder_vbat, "target mV for last level (4400..4600, default 4570)");
+
+static bool ladder_probe;
+module_param(ladder_probe, bool, 0644);
+MODULE_PARM_DESC(ladder_probe, "1 = log puc_strategy last row (read-only)");
+
+/* 调试用：忽略校验中毒状态强制改写（默认 0）*/
+static bool ladder_force;
+module_param(ladder_force, bool, 0644);
+MODULE_PARM_DESC(ladder_force, "1 = ignore poison and patch anyway (debug only)");
+
+/* ============================================================================
+ * PPS/UFCS 阶梯表运行期改写（ladder_hook）—— 离线 RE 结论
+ *
+ * puc_strategy_get_data(puc, out)（copy2，实际由 vtable 调用）：
+ *   puc + g_desc_off     -> curve_desc { rows@+0x0, num@+0x8 }
+ *                           （g_desc_off 随小版本变化：如 C15=0x2f0 / C16.0.5=0x310 / C16.0.10 & C17=0x378）
+ *   puc + g_desc_off + 8 -> cur_level（档位索引）
+ *   row = rows + cur_level * 0x14；行结构 5×u32（20B），其中 row[1](+0x04) = target_vbat，
+ *   row[3](+0x0c) = flags（bit0=1 标示末档）
+ *   推进条件：vbat > row[cur].target_vbat -> cur++；cur >= num -> "curve exit"
+ *
+ * 所以"改表"= 把**最后一行的 target_vbat** 抬高至 ladder_vbat（默认 4570mV）：
+ *   index 到 num-1 就停住，不再越界 -> 不打印 curve exit -> PPS/UFCS 不退。
+ *
+ * 定位方式：默认通过全局唯一锚点 puc2_strategy_register 动态解析 copy2 入口地址与 g_desc_off；
+ *   仅在显式传入加载参数 ladder_dup_delta (>0) 时走 symbol_name + offset 手工兜底。
+ * ==========================================================================*/
+#define PUC_DUP_DELTA   0x2d1c	/* 参考基线：C16.0.10.501 (0x1a4314 - 0x1a15f8) */
+#define PUC_DESC_OFF    0x378	/* 手工 delta 兜底默认偏移（自动锚点模式下动态解析覆盖）*/
+#define PUC_ROW_SZ      0x14
+#define PUC_ROW_VBAT    0x04
+
+/* 前置声明：入口序言校验 */
+static bool puc_entry_ok(u32 insn);
+
+/* ============================================================================
+ * 跨版本锚点自定位
+ * 问题：puc_strategy_get_data 有两份同名 LOCAL 函数，vtable 用第二份；两份的 delta
+ *       每个小版本都不同（实测 0x2654/0x26f0/0x260c/0x2698/0x2d1c/0x2f3c），
+ *       结构体偏移也不同（0x2f0 / 0x310 / 0x378）。硬编码必然失效。
+ * 做法：puc2_strategy_register 在全部已知版本（C15~C17）里都是唯一的 36 字节 GLOBAL 函数，
+ *       其前几条指令用 adrp + add(sh=0) 装载 v2 描述符地址；desc+0x38 就是 get_data 指针。
+ *       于是完全不依赖 delta / 结构表，OTA 后自动跟。任一步失败 -> 不注册钩子（fail-closed）。
+ * ==========================================================================*/
+static unsigned long g_puc_addr;   /* 解析出的 get_data 实际地址 */
+static int g_desc_off = PUC_DESC_OFF;
+static int g_ladder_src;           /* 0=未启用 1=锚点 2=手工 delta */
+
+static int ladder_dup_delta;       /* >0 = 加载时手工指定 delta（兜底/调试，仅加载时生效）*/
+module_param(ladder_dup_delta, int, 0444);
+MODULE_PARM_DESC(ladder_dup_delta, "manual dup delta for puc_strategy_get_data (0 = auto anchor, >=0)");
+
+static u32 cv_rd32(unsigned long a)
+{
+	u32 v = 0;
+
+	puc_rd(&v, (const void *)a, 4);
+	return v;
+}
+
+/* adrp Xd, imm ; add Xd, Xd, #imm12 (sh=0) -> 绝对地址 */
+static unsigned long cv_adrp_add(unsigned long pc, u32 adrp, u32 add)
+{
+	long immhi = (long)((adrp >> 5) & 0x7FFFFu);
+	long immlo = (long)((adrp >> 29) & 0x3u);
+	long imm = (immhi << 2) | immlo;
+
+	if (imm & (1L << 20))
+		imm -= (1L << 21);
+	imm <<= 12;
+	return (pc & ~0xFFFUL) + (unsigned long)imm + (unsigned long)((add >> 10) & 0xFFFu);
+}
+
+static unsigned long cv_anchor_desc(unsigned long fn)
+{
+	u32 w[8];
+	int i;
+
+	for (i = 0; i < 8; i++)
+		w[i] = cv_rd32(fn + i * 4);
+	for (i = 0; i + 1 < 8; i++) {
+		if ((w[i] & 0x9F000000u) != 0x90000000u)		/* adrp */
+			continue;
+		if ((w[i + 1] & 0xFFC00000u) != 0x91000000u)	/* add Xd, Xn, #imm12, lsl #0 (sh=0) */
+			continue;
+		if ((w[i] & 0x1Fu) != (w[i + 1] & 0x1Fu))		/* Rd 相同 */
+			continue;
+		if ((w[i] & 0x1Fu) != ((w[i + 1] >> 5) & 0x1Fu))/* Rn == Rd */
+			continue;
+		return cv_adrp_add(fn + i * 4, w[i], w[i + 1]);
+	}
+	return 0;
+}
+
+/* 在 get_data 入口 64 条指令内找来自 puc（x0 或其 mov xM,x0 别名）的
+ * ldr Xt,[base,#o1] 与随后同基址家族 ldr Wt,[base,#o1+8]（验证 curve_desc + cur_level 布局）。
+ * 跨 C15~C17 7 个实机 OTA 镜像已验证：w[i] 均以 x0 为基址，w[j] 以 x0 或 x20(mov x20,x0) 为基址。 */
+static bool cv_fingerprint(unsigned long fn, int *desc_off)
+{
+	u32 w[64];
+	u32 base_mask = 1u << 0; /* 已知持有 puc 指针的寄存器位图，初始仅含 x0 */
+	int i, j;
+
+	for (i = 0; i < 64; i++)
+		w[i] = cv_rd32(fn + i * 4);
+	for (i = 0; i < 64; i++) {
+		int o1;
+		u32 rn1;
+
+		/* 记录序言中 mov xRd, x0（即 orr xRd, xzr, x0: 0xAA0003E0 | Rd）*/
+		if ((w[i] & 0xFFFFFFE0u) == 0xAA0003E0u) {
+			u32 rd = w[i] & 0x1Fu;
+
+			if (rd < 31)
+				base_mask |= (1u << rd);
+			continue;
+		}
+		if ((w[i] & 0xFFC00000u) != 0xF9400000u)	/* ldr Xt,[Xn,#imm] */
+			continue;
+		rn1 = (w[i] >> 5) & 0x1Fu;
+		if (rn1 != 0 && !(base_mask & (1u << rn1)))	/* 基址必须为 x0 或其别名 */
+			continue;
+		o1 = (int)(((w[i] >> 10) & 0xFFFu) * 8);
+		if (o1 < 0x200 || o1 > 0x400)
+			continue;
+		{
+			u32 inner_mask = base_mask;
+
+			for (j = i + 1; j < 64; j++) {
+				int o2;
+				u32 rn2;
+
+				if ((w[j] & 0xFFFFFFE0u) == 0xAA0003E0u) {
+					u32 rd = w[j] & 0x1Fu;
+
+					if (rd < 31)
+						inner_mask |= (1u << rd);
+					continue;
+				}
+				if ((w[j] & 0xFFC00000u) != 0xB9400000u)/* ldr Wt,[Xm,#imm] */
+					continue;
+				rn2 = (w[j] >> 5) & 0x1Fu;
+				if (!(inner_mask & (1u << rn2)))	/* 与 puc 同源基址 */
+					continue;
+				o2 = (int)(((w[j] >> 10) & 0xFFFu) * 4);
+				if (o2 != o1 + 8)
+					continue;
+				*desc_off = o1;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/* 行步长指纹：函数体内应出现 mov w?,#0x14 */
+static bool cv_has_stride(unsigned long fn)
+{
+	u32 w[64];
+	int i;
+
+	for (i = 0; i < 64; i++)
+		w[i] = cv_rd32(fn + i * 4);
+	for (i = 0; i < 64; i++)
+		if ((w[i] & 0xFF800000u) == 0x52800000u && ((w[i] >> 5) & 0xFFFFu) == 0x14u)
+			return true;
+	return false;
+}
+
+/* 返回 0 且 g_puc_addr 非 0 表示锚点解析成功 */
+static int cv_resolve_puc(void)
+{
+	struct kprobe anchor = { .symbol_name = "puc2_strategy_register" };
+	unsigned long an, desc, gd;
+	int doff = 0;
+
+	if (register_kprobe(&anchor)) {
+		pr_err("cvchg: anchor puc2_strategy_register 不可解析\n");
+		return -ENOENT;
+	}
+	an = (unsigned long)anchor.addr;
+	unregister_kprobe(&anchor);
+
+	if (!kaddr_valid(an) || (an & 3)) {
+		pr_err("cvchg: anchor 地址非法 %#lx\n", an);
+		return -EINVAL;
+	}
+	desc = cv_anchor_desc(an);
+	if (!kaddr_valid(desc) || (desc & 7)) {
+		pr_err("cvchg: anchor desc 解码失败 %#lx\n", desc);
+		return -EINVAL;
+	}
+	gd = puc_rd_u64((const void *)(desc + 0x38));
+	if (!kaddr_valid(gd) || (gd & 3)) {
+		pr_err("cvchg: anchor get_data 指针非法 %#lx\n", gd);
+		return -EINVAL;
+	}
+	if (!puc_entry_ok(cv_rd32(gd))) {
+		pr_err("cvchg: anchor get_data 入口指纹不符 %#lx\n", gd);
+		return -EINVAL;
+	}
+	if (!cv_fingerprint(gd, &doff)) {
+		pr_err("cvchg: 结构偏移指纹未匹配\n");
+		return -EINVAL;
+	}
+	if (!cv_has_stride(gd)) {
+		pr_err("cvchg: 行步长指纹未匹配\n");
+		return -EINVAL;
+	}
+	g_puc_addr = gd;
+	g_desc_off = doff;
+	g_ladder_src = 1;
+	pr_info("cvchg: anchor ok get_data=%px desc_off=%#x\n",
+		(void *)gd, g_desc_off);
+	return 0;
+}
+
+static atomic_t puc_calls = ATOMIC_INIT(0);
+static atomic_t puc_patch = ATOMIC_INIT(0);
+
+#define PUC_MAXROWS   32
+#define PUC_MAXSAVE   256
+
+/* 注意：本内核手工 symvers 仅导出 11 个基础符号（含 memcpy/memset，不含
+ * copy_from_kernel_nofault / _raw_spin_lock_irqsave / scnprintf）。
+ * 因此这里用纯内联指令实现关中断 + acquire/release 自旋锁以及字节读，
+ * 零新增未导出符号；安全边界由「严格指针/值域校验 + 不可恢复错误 fail-closed」保障。*/
+
+struct puc_save {
+	unsigned long addr;
+	u32 orig;
+	u32 patched;
+};
+static struct puc_save puc_saved[PUC_MAXSAVE];
+static int puc_saved_n; /* 仅在 puc_lock 保护下读写 */
+
+/* 关本地中断 + acquire/release 自旋锁（纯 inline 指令，不引入 _raw_spin_lock_irqsave）：
+ * - local_irq_save 防止进程上下文（sysfs 写 ladder_hook=0）持锁期间被同核中断/抢占进 kprobe 死锁；
+ * - atomic_cmpxchg_acquire / atomic_set_release 确保 ARM64 弱内存序下 puc_saved[] 与
+ *   target_vbat 写回对多核完全可见，杜绝撕裂读与关钩子 TOCTOU。*/
+static atomic_t puc_lockv = ATOMIC_INIT(0);
+
+static inline void puc_lock(unsigned long *flags)
+{
+	local_irq_save(*flags);
+	while (atomic_cmpxchg_acquire(&puc_lockv, 0, 1) != 0)
+		cpu_relax();
+}
+
+static inline void puc_unlock(unsigned long flags)
+{
+	atomic_set_release(&puc_lockv, 0);
+	local_irq_restore(flags);
+}
+
+/* 1 = 不可恢复错误（入口序言不符或原值保存表已满），永久停写（fail-closed）；
+ * 曲线内容或指针异常仅走 puc_skip 跳过本次，不置 poison。*/
+static atomic_t puc_poisoned = ATOMIC_INIT(0);
+static atomic_t puc_skipped = ATOMIC_INIT(0);
+static atomic_t puc_skip_reason = ATOMIC_INIT(0);
+static bool puc_skip_logged;
+
+static void puc_poison(const char *why)
+{
+	if (atomic_xchg(&puc_poisoned, 1) == 0)
+		pr_err("cvchg: puc disabled (%s) -> 停写；调试可写 ladder_force=1\n", why);
+}
+
+/* 运行期"这条曲线不符合预期" -> 跳过本次改写，不停写。首次打印具体原因与数值。*/
+static int puc_skip(int reason, const char *why, u32 num, u32 extra)
+{
+	atomic_inc(&puc_skipped);
+	atomic_set(&puc_skip_reason, reason);
+	if (!READ_ONCE(puc_skip_logged)) {
+		WRITE_ONCE(puc_skip_logged, true);
+		pr_info("cvchg: puc skip curve (%s) num=%u extra=%u -> 本次不改写\n",
+			why, num, extra);
+	}
+	return 0;
+}
+
+/* 显式清除 poison（默认 fail-closed：校验失败即永久停写，必须人工 reset）*/
+static int ladder_reset_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+
+	if (ret)
+		return ret;
+	if (v) {
+		atomic_set(&puc_poisoned, 0);
+		pr_info("cvchg: puc poison cleared by user\n");
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops ladder_reset_ops = { .set = ladder_reset_set };
+module_param_cb(ladder_reset, &ladder_reset_ops, NULL, 0200);
+MODULE_PARM_DESC(ladder_reset, "write 1 to clear poison flag (fail-closed by default)");
+
+static int puc_rd(void *dst, const void *src, size_t n)
+{
+	u8 *d = (u8 *)dst;
+	const u8 *s = (const u8 *)src;
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		d[i] = READ_ONCE(s[i]);
+	return 0;
+}
+
+static unsigned long puc_rd_u64(const void *src)
+{
+	unsigned long v = 0;
+
+	puc_rd(&v, src, sizeof(v));
+	return v;
+}
+
+static u32 puc_rd_u32(const void *src)
+{
+	u32 v = 0;
+
+	puc_rd(&v, src, sizeof(v));
+	return v;
+}
+
+/* 写前保存原值（调用方必须已持 puc_lock）；返回 false 表示保存表已满，调用方必须拒绝写入 */
+static bool puc_save_orig_locked(unsigned long addr, u32 orig, u32 patched)
+{
+	int i;
+
+	for (i = 0; i < puc_saved_n && i < PUC_MAXSAVE; i++) {
+		if (puc_saved[i].addr == addr) {
+			/* 同一地址再次被抬高（如调高 ladder_vbat）：保留最初 orig，更新 patched */
+			puc_saved[i].patched = patched;
+			return true;
+		}
+	}
+	/* N6：保存表已满时拒绝写入，绝不"继续改但记不下原值"（否则无法恢复）*/
+	if (puc_saved_n >= PUC_MAXSAVE)
+		return false;
+
+	puc_saved[puc_saved_n].addr = addr;
+	puc_saved[puc_saved_n].orig = orig;
+	puc_saved[puc_saved_n].patched = patched;
+	puc_saved_n++;
+	return true;
+}
+
+/* 恢复全部已改写行（调用方必须已持 puc_lock；严禁在关中断临界区内调用 printk）*/
+static void puc_restore_all_locked(int *restored, int *skipped, unsigned long *first_skip)
+{
+	int i, done = 0, skip = 0;
+	unsigned long skip_addr = 0;
+
+	for (i = 0; i < puc_saved_n && i < PUC_MAXSAVE; i++) {
+		if (!puc_saved[i].addr)
+			continue;
+		/* N8：仅当当前值仍等于我们上次写入的 patched 时才回写，避免误写被释放/复用的内存 */
+		if (puc_rd_u32((const void *)puc_saved[i].addr) != puc_saved[i].patched) {
+			if (!skip_addr)
+				skip_addr = puc_saved[i].addr;
+			skip++;
+			puc_saved[i].addr = 0;
+			continue;
+		}
+		WRITE_ONCE(*(u32 *)puc_saved[i].addr, puc_saved[i].orig);
+		puc_saved[i].addr = 0;
+		done++;
+	}
+	puc_saved_n = 0;
+	*restored = done;
+	*skipped = skip;
+	*first_skip = skip_addr;
+}
+
+static void puc_restore_log(int done, int skip, unsigned long first_skip)
+{
+	if (skip)
+		pr_warn("cvchg: restore skipped %d row(s) (value changed, first=%px)\n",
+			skip, (void *)first_skip);
+	if (done)
+		pr_info("cvchg: ladder table restored (%d rows)\n", done);
+}
+
+static void puc_restore_all(void)
+{
+	int done = 0, skip = 0;
+	unsigned long flags, first_skip = 0;
+
+	puc_lock(&flags);
+	puc_restore_all_locked(&done, &skip, &first_skip);
+	puc_unlock(flags);
+	puc_restore_log(done, skip, first_skip);
+}
+
+/* ladder_hook 参数：写 1 = 允许改写（不清 poison，清 poison 需写 ladder_reset=1）；
+ * 写 0 = 在同一 puc_lock 下置 0 并恢复原表，彻底消除与 puc_pre 的 TOCTOU 竞态。*/
+static int puc_hook_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+	int done = 0, skip = 0;
+	unsigned long flags, first_skip = 0;
+
+	if (ret)
+		return ret;
+	if (v) {
+		puc_lock(&flags);
+		WRITE_ONCE(ladder_hook, 1);
+		puc_unlock(flags);
+	} else {
+		puc_lock(&flags);
+		WRITE_ONCE(ladder_hook, 0);
+		puc_restore_all_locked(&done, &skip, &first_skip);
+		puc_unlock(flags);
+		puc_restore_log(done, skip, first_skip);
+	}
+	return 0;
+}
+
+static int puc_hook_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, READ_ONCE(ladder_hook));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+/* 读路径统一经 puc_rd 逐行校验（仅占 20B 栈帧，避免在 kprobe 栈上分配 640B 数组），
+ * 先全表校验再持锁原子保存并写入，任一异常均跳过或 fail-closed。*/
+static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long puc = (unsigned long)regs->regs[0];
+	unsigned long desc, rows;
+	u32 num, prev_vbat = 0, row[5];
+	int want, i;
+
+	if (!READ_ONCE(ladder_hook) || !kaddr_valid(puc) || (puc & 7))
+		return 0;
+
+	atomic_inc(&puc_calls);
+
+	if (atomic_read(&puc_poisoned) && !READ_ONCE(ladder_force))
+		return 0;
+
+	desc = puc_rd_u64((const void *)(puc + (unsigned long)g_desc_off));
+	if (!kaddr_valid(desc) || (desc & 7))
+		return puc_skip(1, "curve_desc ptr", 0, (u32)desc);
+	rows = puc_rd_u64((const void *)desc);
+	num  = puc_rd_u32((const void *)(desc + 0x8));
+	if (!kaddr_valid(rows) || (rows & 3))
+		return puc_skip(2, "rows ptr", num, (u32)rows);
+	if (num < 1 || num > PUC_MAXROWS)
+		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
+
+	/* 全表逐行校验：
+	 * 行布局（共 0x14 = 20B，5×u32，离线 RE 确认）：
+	 *   row[0] (+0x00): target_curr (mA, 合法 0..12000)
+	 *   row[1] (+0x04): target_vbat (mV, 合法 3800..4700，逐行单调不减)
+	 *   row[2] (+0x08): step/exit 辅参 (合法 0..20000)
+	 *   row[3] (+0x0c): flags（仅低 3 位有效，末档 bit0 必须置 1）
+	 *   row[4] (+0x10): 保留/辅参
+	 * 循环正常结束时，row[0..4] 即为末档行（num - 1）。*/
+	for (i = 0; i < (int)num; i++) {
+		puc_rd(row, (const void *)(rows + (unsigned long)i * PUC_ROW_SZ), PUC_ROW_SZ);
+		if (row[1] < 3800 || row[1] > 4700 || row[2] > 20000 ||
+		    row[0] > 12000 || (row[3] & ~7u))
+			return puc_skip(4, "row range", num, row[1]);
+		if (i && row[1] < prev_vbat)
+			return puc_skip(5, "row order", num, row[1]);
+		prev_vbat = row[1];
+	}
+	if (!(row[3] & 1u))
+		return puc_skip(6, "last flag bit0 not set", num, row[3]);
+
+	want = READ_ONCE(ladder_vbat);
+
+	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
+		pr_info("cvchg: puc num=%u last=[%u %u %u %u]\n",
+			num, row[0], row[1], row[2], row[3]);
+
+	/* 末档抬 target_vbat（解除 curve exit）：二次检查 ladder_hook + 保存原值 + 写入同一把锁 */
+	if (row[1] >= 4000 && want >= 4400 && want > (int)row[1] && want <= 4600) {
+		unsigned long a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
+		unsigned long flags;
+		u32 cur_vbat = row[1];
+		bool did_patch = false;
+		bool table_full = false;
+
+		puc_lock(&flags);
+		if (READ_ONCE(ladder_hook) &&
+		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
+			cur_vbat = puc_rd_u32((const void *)a);
+			if (cur_vbat >= 4000 && want > (int)cur_vbat && want <= 4600) {
+				if (puc_save_orig_locked(a, cur_vbat, (u32)want)) {
+					WRITE_ONCE(*(u32 *)a, (u32)want);
+					did_patch = true;
+				} else {
+					table_full = true;
+				}
+			}
+		}
+		puc_unlock(flags);
+
+		if (table_full)
+			puc_poison("save table full");
+		if (did_patch) {
+			atomic_inc(&puc_patch);
+			pr_info("cvchg: puc last row vbat %u -> %d (num=%u)\n",
+				cur_vbat, want, num);
+		}
+	}
+
+	return 0;
+}
+
+/* 确认注入点确实落在函数入口（避免 OTA 后 offset 落到函数中段）*/
+static bool puc_entry_ok(u32 insn)
+{
+	/* 只接受"函数入口风格"的首指令（AArch64 编码精确掩码）：
+	 *   paciasp 0xD503233F / pacibsp 0xD503237F
+	 *   bti c 0xD503245F / bti j 0xD503249F / bti jc 0xD50324DF
+	 *   stp x29,x30,[sp,#-N]!  (insn & 0xFFC07FFF) == 0xA9807BFD
+	 *   sub sp,sp,#N           (insn & 0xFF8003FF) == 0xD10003FF  <- 必须 Rn=Rd=SP
+	 *   mov x29,sp             0x910003FD */
+	switch (insn) {
+	case 0xD503233F:
+	case 0xD503237F:
+	case 0xD503245F:
+	case 0xD503249F:
+	case 0xD50324DF:
+	case 0x910003FD:
+		return true;
+	default:
+		break;
+	}
+	if ((insn & 0xFFC07FFFu) == 0xA9807BFDu)
+		return true;
+	if ((insn & 0xFF8003FFu) == 0xD10003FFu)
+		return true;
+	return false;
+}
+
+static struct kprobe puc_kp = {
+	.symbol_name = "puc_strategy_get_data",
+	.offset      = PUC_DUP_DELTA,
+	.pre_handler = puc_pre,
+};
+
+static bool puc_kp_ok;
+
+static int puc_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	n += int_str(buf + n, atomic_read(&puc_calls));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&puc_patch));
+	buf[n++] = ' ';
+	n += int_str(buf + n, puc_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&puc_poisoned));
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_ladder_src);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_desc_off);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&puc_skipped));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&puc_skip_reason));
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops puc_stat_ops = { .get = puc_stat_get };
+module_param_cb(puc_stat, &puc_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason");
+
+/* ============================================================================
+ * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，固定 44.0℃ -> 50.0℃）
+ *
+ * 背景（反汇编 C15.126 ~ C17.101 全部 7 版 oplus_chg_v2.ko 确认）：
+ *   - UFCS / PPS 的 44.5℃ 触发 SWITCH_TEMP_RANGE(0x13)、44.5℃ 进入 WARM(0x11) 投
+ *     CHG_FULL_WARM_VOTER、以及重入检查 shell_temp > 43.0℃ 投 BATT_TEMP_VOTER 锁死 5V，
+ *     全部同源读取堆结构体 chip->limits 中的一对相邻配置字段：
+ *       default_*_normal_high_temp (初值 440) 与 *_normal_high_temp (初值 440，紧邻 +4 为
+ *       *_batt_over_high_temp = 510，紧邻 -4 为 *_normal_low_temp = 350)。
+ *   - oplus_chg_v2.ko 在 vendor_dlkm 极早期即完成 probe()，运行期不再调用 OF 读取函数，
+ *     因此无法在用户态启动后靠 kretprobe(of_property_read_variable_u32_array) 拦截；
+ *     改为运行期直接定位并改写堆上该对字段，同时保留 51.0℃+ 原厂过温强杀，且支持
+ *     warm_hook=0 / 高温 50℃ 交还 / rmmod 时持锁原子写回原值 440（零残留）。
+ *
+ * 跨版本零硬编码自定位（7/7 版本 × UFCS/PPS = 14/14 静态验证零误判）：
+ *   1) 对 oplus_{ufcs,pps}_monitor_work 扫至下一个 paciasp/pacibsp（上限 4608 指令）：
+ *      全函数唯一出现成对滞回三指令：
+ *        ldr wR, [xBase, #nh] ; add wR, wR, #10 ; str wR, [xBase, #nh]
+ *        ldr wR, [xBase, #nh] ; sub wR, wR, #10 ; str wR, [xBase, #nh]
+ *      的偏移即 nh_off；向 nh_off 重复回写的源偏移即 def_off（delta = nh_off - def_off）。
+ *   2) 为覆盖“冷插电在 44~49℃ 尚未进入 monitor_work 就先被重入检查拦截”的边界，额外解析：
+ *      - UFCS：oplus_ufcs_gauge_update_work（7/7 存在，5V 下每 5s 运行）中 ldr+sub #10 偏移；
+ *      - PPS ：oplus_pps_charge_allow_check（7/7 存在，重入前执行）中 ldr+sub #10 最大偏移；
+ *      用同一 delta 推出 def_off，与 monitor_work 共享同一个协议槽位（指向同一堆地址）。
+ * ==========================================================================*/
+#define WARM_TARGET_TEMP      500	/* 50.0℃（0.1℃ 单位，严格低于原厂 HIGH 51.0℃）*/
+#define WARM_SCAN_MAX_INSNS   4608	/* 0x4800B，覆盖 C15~C17 monitor_work */
+#define WARM_SUB10_MAX_INSNS  256	/* 0x400B，覆盖 gauge_update / allow_check */
+#define WARM_MAX_CANDS        16
+
+enum {
+	WARM_SLOT_UFCS = 0,
+	WARM_SLOT_PPS  = 1,
+	WARM_SLOT_NUM  = 2,
+};
+
+struct warm_slot {
+	const char *tag;
+	unsigned long def_addr;
+	unsigned long nh_addr;
+	s32 orig_def;
+	s32 orig_nh;
+	s32 over_high;
+	bool captured;
+	bool active;
+};
+
+static struct warm_slot warm_slots[WARM_SLOT_NUM] = {
+	[WARM_SLOT_UFCS] = { .tag = "ufcs" },
+	[WARM_SLOT_PPS]  = { .tag = "pps"  },
+};
+
+static atomic_t warm_lockv   = ATOMIC_INIT(0);
+static atomic_t warm_calls   = ATOMIC_INIT(0);
+static atomic_t warm_patched = ATOMIC_INIT(0);
+static atomic_t warm_skipped = ATOMIC_INIT(0);
+
+static inline void warm_lock(unsigned long *flags)
+{
+	local_irq_save(*flags);
+	while (atomic_cmpxchg_acquire(&warm_lockv, 0, 1) != 0)
+		cpu_relax();
+}
+
+static inline void warm_unlock(unsigned long flags)
+{
+	atomic_set_release(&warm_lockv, 0);
+	local_irq_restore(flags);
+}
+
+static int warm_hook;   /* 0/1，默认 0，由 cvchg.sh 控制 */
+static int warm_hook_set(const char *val, const struct kernel_param *kp);
+static int warm_hook_get(char *buf, const struct kernel_param *kp);
+static const struct kernel_param_ops warm_hook_ops = {
+	.set = warm_hook_set,
+	.get = warm_hook_get,
+};
+module_param_cb(warm_hook, &warm_hook_ops, &warm_hook, 0644);
+MODULE_PARM_DESC(warm_hook, "1 = raise UFCS/PPS WARM threshold 44.0->50.0C; 0 = restore (default 0)");
+
+static bool warm_debug;
+module_param(warm_debug, bool, 0644);
+MODULE_PARM_DESC(warm_debug, "1 = verbose kmsg for warm_hook");
+
+/* 解析出的各注入点偏移 */
+static int g_ufcs_mon_nh, g_ufcs_mon_def;
+static int g_ufcs_gw_nh,  g_ufcs_gw_def;
+static int g_pps_mon_nh,  g_pps_mon_def;
+static int g_pps_ac_nh,   g_pps_ac_def;
+
+static bool warm_ufcs_mon_ok, warm_ufcs_gw_ok;
+static bool warm_pps_mon_ok,  warm_pps_ac_ok;
+
+static inline bool a64_is_ldr_w(u32 w)   { return (w & 0xFFC00000u) == 0xB9400000u; }
+static inline bool a64_is_str_w(u32 w)   { return (w & 0xFFC00000u) == 0xB9000000u; }
+static inline bool a64_is_add_wi(u32 w)  { return (w & 0xFFC00000u) == 0x11000000u; }
+static inline bool a64_is_sub_wi(u32 w)  { return (w & 0xFFC00000u) == 0x51000000u; }
+static inline u32  a64_rd(u32 w)         { return w & 0x1Fu; }
+static inline u32  a64_rn(u32 w)         { return (w >> 5) & 0x1Fu; }
+static inline u32  a64_imm12(u32 w)      { return (w >> 10) & 0xFFFu; }
+
+static inline bool a64_is_pac_entry(u32 w)
+{
+	return w == 0xD503233Fu || w == 0xD503237Fu;
+}
+
+/* 扫描函数前 24 条指令，收集持有 x0 参数的基址寄存器位图（x0 及 mov xR, x0 别名） */
+static u32 warm_scan_base_mask(unsigned long fn, int max_n)
+{
+	u32 mask = 1u << 0;
+	int i, lim = max_n < 24 ? max_n : 24;
+
+	for (i = 0; i < lim; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if (i > 0 && a64_is_pac_entry(w))
+			break;
+		if ((w & 0xFFFFFFE0u) == 0xAA0003E0u) {
+			u32 rd = w & 0x1Fu;
+
+			if (rd < 31)
+				mask |= (1u << rd);
+		}
+	}
+	return mask;
+}
+
+/* 统计函数有效指令数（遇下一函数 paciasp/pacibsp 停止，硬封顶 max_n） */
+static int warm_fn_insns(unsigned long fn, int max_n)
+{
+	int i;
+
+	for (i = 1; i < max_n; i++) {
+		if (a64_is_pac_entry(cv_rd32(fn + (unsigned long)i * 4)))
+			return i;
+	}
+	return max_n;
+}
+
+/* 从 oplus_{ufcs,pps}_monitor_work 中反解 nh_off 与 def_off（零硬编码，fail-closed） */
+static bool warm_scan_monitor_work(unsigned long fn, int *nh_out, int *def_out)
+{
+	int n_insns = warm_fn_insns(fn, WARM_SCAN_MAX_INSNS);
+	u32 base_mask = warm_scan_base_mask(fn, n_insns);
+	int add_offs[WARM_MAX_CANDS], sub_offs[WARM_MAX_CANDS];
+	int n_add = 0, n_sub = 0;
+	int def_offs[WARM_MAX_CANDS], def_cnts[WARM_MAX_CANDS];
+	int n_def = 0;
+	int nh_off = -1, nh_matches = 0;
+	int best_def = -1, best_cnt = 0;
+	int i, j, k;
+
+	if (n_insns < 32)
+		return false;
+
+	for (i = 0; i + 2 < n_insns; i++) {
+		u32 w0 = cv_rd32(fn + (unsigned long)i * 4);
+		u32 w1, w2, rt, br;
+		int off;
+
+		if (!a64_is_ldr_w(w0))
+			continue;
+		br = a64_rn(w0);
+		if (!(base_mask & (1u << br)))
+			continue;
+		w2 = cv_rd32(fn + (unsigned long)(i + 2) * 4);
+		if (!a64_is_str_w(w2))
+			continue;
+		rt = a64_rd(w0);
+		off = (int)(a64_imm12(w0) * 4);
+		if (a64_rn(w2) != br || a64_rd(w2) != rt || (int)(a64_imm12(w2) * 4) != off)
+			continue;
+		w1 = cv_rd32(fn + (unsigned long)(i + 1) * 4);
+		if (a64_is_add_wi(w1) && a64_rd(w1) == rt && a64_rn(w1) == rt && a64_imm12(w1) == 10u) {
+			if (n_add < WARM_MAX_CANDS)
+				add_offs[n_add++] = off;
+		} else if (a64_is_sub_wi(w1) && a64_rd(w1) == rt && a64_rn(w1) == rt && a64_imm12(w1) == 10u) {
+			if (n_sub < WARM_MAX_CANDS)
+				sub_offs[n_sub++] = off;
+		}
+	}
+
+	/* 必须恰有 1 个偏移同时存在 +10 与 -10 滞回读写 */
+	for (i = 0; i < n_add; i++) {
+		bool in_sub = false, dup = false;
+
+		for (j = 0; j < i; j++)
+			if (add_offs[j] == add_offs[i])
+				dup = true;
+		if (dup)
+			continue;
+		for (j = 0; j < n_sub; j++)
+			if (sub_offs[j] == add_offs[i]) {
+				in_sub = true;
+				break;
+			}
+		if (in_sub) {
+			nh_off = add_offs[i];
+			nh_matches++;
+		}
+	}
+	if (nh_matches != 1 || nh_off < 0x100)
+		return false;
+
+	/* 反向追踪所有 str wR, [xBase, #nh_off] 的源 ldr wR, [xBase, #doff] */
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 treg, br;
+		int low_k;
+
+		if (!a64_is_str_w(w))
+			continue;
+		br = a64_rn(w);
+		if (!(base_mask & (1u << br)) || (int)(a64_imm12(w) * 4) != nh_off)
+			continue;
+		treg = a64_rd(w);
+		low_k = i > 13 ? i - 13 : 0;
+		for (k = i - 1; k >= low_k; k--) {
+			u32 wk = cv_rd32(fn + (unsigned long)k * 4);
+
+			if (a64_is_ldr_w(wk) && a64_rd(wk) == treg) {
+				if (a64_rn(wk) == br) {
+					int doff = (int)(a64_imm12(wk) * 4);
+					int diff = nh_off - doff;
+
+					if (diff >= 0x20 && diff <= 0x60) {
+						bool found = false;
+
+						for (j = 0; j < n_def; j++) {
+							if (def_offs[j] == doff) {
+								def_cnts[j]++;
+								found = true;
+								break;
+							}
+						}
+						if (!found && n_def < WARM_MAX_CANDS) {
+							def_offs[n_def] = doff;
+							def_cnts[n_def] = 1;
+							n_def++;
+						}
+					}
+				}
+				break;
+			}
+			/* 若目标寄存器被算术/立即数/mov 覆写则终止该条回溯 */
+			if (((wk & 0x7F800000u) == 0x11000000u ||
+			     (wk & 0x7F800000u) == 0x51000000u ||
+			     (wk & 0x7F800000u) == 0x52800000u) && a64_rd(wk) == treg)
+				break;
+			if ((wk & 0xFFE0FFE0u) == 0x2A0003E0u && a64_rd(wk) == treg)
+				break;
+		}
+	}
+
+	for (j = 0; j < n_def; j++) {
+		if (def_cnts[j] > best_cnt) {
+			best_cnt = def_cnts[j];
+			best_def = def_offs[j];
+		}
+	}
+	if (best_cnt < 2 || best_def < 0)
+		return false;
+
+	*nh_out = nh_off;
+	*def_out = best_def;
+	return true;
+}
+
+/* 从 gauge_update_work / charge_allow_check 中找 ldr wR,[xBase,#off]; sub wR,wR,#10 最大偏移 */
+static bool warm_scan_sub10(unsigned long fn, int *nh_out)
+{
+	int n_insns = warm_fn_insns(fn, WARM_SUB10_MAX_INSNS);
+	u32 base_mask = warm_scan_base_mask(fn, n_insns);
+	int best = -1;
+	int i;
+
+	if (n_insns < 16)
+		return false;
+
+	for (i = 0; i + 1 < n_insns; i++) {
+		u32 w0 = cv_rd32(fn + (unsigned long)i * 4);
+		u32 w1;
+
+		if (!a64_is_ldr_w(w0))
+			continue;
+		if (!(base_mask & (1u << a64_rn(w0))))
+			continue;
+		w1 = cv_rd32(fn + (unsigned long)(i + 1) * 4);
+		if (a64_is_sub_wi(w1) && a64_imm12(w1) == 10u &&
+		    a64_rn(w1) == a64_rd(w0) && a64_rd(w1) == a64_rd(w0)) {
+			int off = (int)(a64_imm12(w0) * 4);
+
+			if (off > best)
+				best = off;
+		}
+	}
+	if (best < 0x100)
+		return false;
+	*nh_out = best;
+	return true;
+}
+
+/* 写前对单个协议槽位做四重连续内存值域校验并写 500（需已持 warm_lock） */
+static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
+				  unsigned long nh_a, s32 *out_lo, s32 *out_hi, s32 *out_def)
+{
+	s32 v_lo, v_nh, v_hi, v_def;
+
+	if (!s->captured) {
+		v_lo  = (s32)puc_rd_u32((const void *)(nh_a - 4));
+		v_nh  = (s32)puc_rd_u32((const void *)nh_a);
+		v_hi  = (s32)puc_rd_u32((const void *)(nh_a + 4));
+		v_def = (s32)puc_rd_u32((const void *)def_a);
+
+		/* 四重连续字段指纹校验（fail-closed）：
+		 *  - normal_low_temp   ∈ [250, 420] (实机 350)
+		 *  - normal_high_temp  ∈ [400, 480] (实机 440, 允许 ±10 滞回)
+		 *  - batt_over_high    ∈ [480, 560] 且严格 > WARM_TARGET_TEMP (实机 510 > 500)
+		 *  - default_nh_temp   ∈ [410, 470] (实机 440)
+		 *  - 严格单调：v_lo < v_def < v_hi */
+		if (v_lo < 250 || v_lo > 420 ||
+		    v_nh < 400 || v_nh > 480 ||
+		    v_hi < 480 || v_hi > 560 || v_hi <= WARM_TARGET_TEMP ||
+		    v_def < 410 || v_def > 470 ||
+		    !(v_lo < v_def && v_def < v_hi)) {
+			return -1;
+		}
+		s->def_addr  = def_a;
+		s->nh_addr   = nh_a;
+		s->orig_def  = v_def;
+		s->orig_nh   = v_nh;
+		s->over_high = v_hi;
+		s->captured  = true;
+		*out_lo = v_lo;
+		*out_hi = v_hi;
+		*out_def = v_def;
+	} else {
+		/* 地址一致性校验（防异常指针漂移） */
+		if (s->def_addr != def_a || s->nh_addr != nh_a)
+			return -2;
+		*out_lo = (s32)puc_rd_u32((const void *)(s->nh_addr - 4));
+		*out_hi = s->over_high;
+		*out_def = s->orig_def;
+	}
+
+	if (!s->active) {
+		WRITE_ONCE(*(s32 *)s->def_addr, WARM_TARGET_TEMP);
+		WRITE_ONCE(*(s32 *)s->nh_addr, WARM_TARGET_TEMP);
+		s->active = true;
+		return 1;
+	}
+	/* 若内核在温区边界做了微调且仍开启 warm_hook，确保 default 保持 500 */
+	if ((s32)puc_rd_u32((const void *)s->def_addr) != WARM_TARGET_TEMP)
+		WRITE_ONCE(*(s32 *)s->def_addr, WARM_TARGET_TEMP);
+	return 0;
+}
+
+/* 恢复全部已激活协议槽位（调用方必须已持 warm_lock，临界区内禁止 printk） */
+static void warm_restore_all_locked(int *restored, int *skipped)
+{
+	int i, done = 0, skip = 0;
+
+	for (i = 0; i < WARM_SLOT_NUM; i++) {
+		struct warm_slot *s = &warm_slots[i];
+		s32 cur_def, cur_nh;
+
+		if (!s->captured || !s->active)
+			continue;
+		cur_def = (s32)puc_rd_u32((const void *)s->def_addr);
+		cur_nh  = (s32)puc_rd_u32((const void *)s->nh_addr);
+		/* 仅当内存仍在预期改写值范围内（nh 允许 ±20 滞回）时回写，防误写释放内存 */
+		if (cur_def == WARM_TARGET_TEMP &&
+		    cur_nh >= WARM_TARGET_TEMP - 20 && cur_nh <= WARM_TARGET_TEMP + 20) {
+			WRITE_ONCE(*(s32 *)s->def_addr, s->orig_def);
+			WRITE_ONCE(*(s32 *)s->nh_addr, s->orig_def);
+			done++;
+		} else {
+			skip++;
+		}
+		s->active = false;
+	}
+	*restored = done;
+	*skipped = skip;
+}
+
+static void warm_restore_log(int done, int skip)
+{
+	if (skip)
+		pr_warn("cvchg: warm restore skipped %d slot(s) (value changed)\n", skip);
+	if (done)
+		pr_info("cvchg: warm threshold restored (%d slot(s))\n", done);
+}
+
+static void warm_restore_all(void)
+{
+	int done = 0, skip = 0;
+	unsigned long flags;
+
+	warm_lock(&flags);
+	warm_restore_all_locked(&done, &skip);
+	warm_unlock(flags);
+	warm_restore_log(done, skip);
+}
+
+static void warm_handle(int slot_idx, unsigned long base, int nh_off, int def_off)
+{
+	struct warm_slot *s = &warm_slots[slot_idx];
+	unsigned long def_a, nh_a, flags;
+	s32 v_lo = 0, v_hi = 0, v_def = 0;
+	int rc = 0;
+
+	if (!READ_ONCE(warm_hook) || !kaddr_valid(base) || (base & 7))
+		return;
+
+	atomic_inc(&warm_calls);
+
+	/* 热路径快速短路：已捕获且激活且地址一致 */
+	if (READ_ONCE(s->active) && READ_ONCE(s->captured))
+		return;
+
+	def_a = base + (unsigned long)def_off;
+	nh_a  = base + (unsigned long)nh_off;
+	if (!kaddr_valid(def_a) || (def_a & 3) || !kaddr_valid(nh_a) || (nh_a & 3)) {
+		atomic_inc(&warm_skipped);
+		return;
+	}
+
+	warm_lock(&flags);
+	if (READ_ONCE(warm_hook))
+		rc = warm_apply_slot_locked(s, def_a, nh_a, &v_lo, &v_hi, &v_def);
+	warm_unlock(flags);
+
+	if (rc > 0) {
+		atomic_inc(&warm_patched);
+		pr_info("cvchg: warm %s patched %d -> %d (lo=%d hi=%d def=%px nh=%px)\n",
+			s->tag, v_def, WARM_TARGET_TEMP, v_lo, v_hi,
+			(void *)def_a, (void *)nh_a);
+	} else if (rc < 0) {
+		atomic_inc(&warm_skipped);
+		if (READ_ONCE(warm_debug))
+			pr_warn("cvchg: warm %s fingerprint skip rc=%d\n", s->tag, rc);
+	}
+}
+
+static int warm_ufcs_mon_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	warm_handle(WARM_SLOT_UFCS, (unsigned long)regs->regs[0], g_ufcs_mon_nh, g_ufcs_mon_def);
+	return 0;
+}
+
+static int warm_ufcs_gw_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	warm_handle(WARM_SLOT_UFCS, (unsigned long)regs->regs[0], g_ufcs_gw_nh, g_ufcs_gw_def);
+	return 0;
+}
+
+static int warm_pps_mon_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	warm_handle(WARM_SLOT_PPS, (unsigned long)regs->regs[0], g_pps_mon_nh, g_pps_mon_def);
+	return 0;
+}
+
+static int warm_pps_ac_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	warm_handle(WARM_SLOT_PPS, (unsigned long)regs->regs[0], g_pps_ac_nh, g_pps_ac_def);
+	return 0;
+}
+
+static struct kprobe warm_ufcs_mon_kp = {
+	.symbol_name = "oplus_ufcs_monitor_work",
+	.pre_handler = warm_ufcs_mon_pre,
+};
+static struct kprobe warm_ufcs_gw_kp = {
+	.symbol_name = "oplus_ufcs_gauge_update_work",
+	.pre_handler = warm_ufcs_gw_pre,
+};
+static struct kprobe warm_pps_mon_kp = {
+	.symbol_name = "oplus_pps_monitor_work",
+	.pre_handler = warm_pps_mon_pre,
+};
+static struct kprobe warm_pps_ac_kp = {
+	.symbol_name = "oplus_pps_charge_allow_check",
+	.pre_handler = warm_pps_ac_pre,
+};
+
+static int warm_hook_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0, ret = kstrtoint(val, 0, &v);
+	int i, done = 0, skip = 0, reapplied = 0;
+	unsigned long flags;
+
+	if (ret)
+		return ret;
+	if (v) {
+		warm_lock(&flags);
+		WRITE_ONCE(warm_hook, 1);
+		/* 已捕获槽位立即就地生效，无需等待下一次 kprobe 触发 */
+		for (i = 0; i < WARM_SLOT_NUM; i++) {
+			struct warm_slot *s = &warm_slots[i];
+
+			if (s->captured && !s->active) {
+				s32 cur_def = (s32)puc_rd_u32((const void *)s->def_addr);
+
+				if (cur_def == s->orig_def) {
+					WRITE_ONCE(*(s32 *)s->def_addr, WARM_TARGET_TEMP);
+					WRITE_ONCE(*(s32 *)s->nh_addr, WARM_TARGET_TEMP);
+					s->active = true;
+					reapplied++;
+				}
+			}
+		}
+		warm_unlock(flags);
+		if (reapplied) {
+			atomic_add(reapplied, &warm_patched);
+			pr_info("cvchg: warm threshold re-applied -> %d (%d slot(s))\n",
+				WARM_TARGET_TEMP, reapplied);
+		}
+	} else {
+		warm_lock(&flags);
+		WRITE_ONCE(warm_hook, 0);
+		warm_restore_all_locked(&done, &skip);
+		warm_unlock(flags);
+		warm_restore_log(done, skip);
+	}
+	return 0;
+}
+
+static int warm_hook_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, READ_ONCE(warm_hook));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+static int warm_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+	int u_ok = (warm_ufcs_mon_ok || warm_ufcs_gw_ok) ? 1 : 0;
+	int p_ok = (warm_pps_mon_ok || warm_pps_ac_ok) ? 1 : 0;
+
+	/* 格式：u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped */
+	n += int_str(buf + n, u_ok);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_UFCS].captured) ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_UFCS].active) ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_UFCS].orig_def));
+	buf[n++] = ' ';
+	n += int_str(buf + n, p_ok);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_PPS].captured) ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_PPS].active) ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, READ_ONCE(warm_slots[WARM_SLOT_PPS].orig_def));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&warm_calls));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&warm_patched));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&warm_skipped));
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops warm_stat_ops = { .get = warm_stat_get };
+module_param_cb(warm_stat, &warm_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(warm_stat, "read: u_ok u_cap u_act u_orig p_ok p_cap p_act p_orig calls patched skipped");
+
+/* 通过临时 kprobe 取符号地址（不依赖未导出 kallsyms_lookup_name） */
+static unsigned long warm_sym_addr(const char *name)
+{
+	struct kprobe probe = { .symbol_name = name };
+	unsigned long a;
+
+	if (register_kprobe(&probe))
+		return 0;
+	a = (unsigned long)probe.addr;
+	unregister_kprobe(&probe);
+	if (!kaddr_valid(a) || (a & 3))
+		return 0;
+	return a;
+}
+
+static void __init warm_init_hooks(void)
+{
+	unsigned long fn_mon, fn_aux;
+	int delta;
+
+	/* ---- UFCS ---- */
+	fn_mon = warm_sym_addr("oplus_ufcs_monitor_work");
+	if (fn_mon && warm_scan_monitor_work(fn_mon, &g_ufcs_mon_nh, &g_ufcs_mon_def)) {
+		delta = g_ufcs_mon_nh - g_ufcs_mon_def;
+		if (register_kprobe(&warm_ufcs_mon_kp) == 0) {
+			warm_ufcs_mon_ok = true;
+			pr_info("cvchg: warm ufcs_mon @ %px (nh=%#x def=%#x delta=%#x)\n",
+				warm_ufcs_mon_kp.addr, g_ufcs_mon_nh, g_ufcs_mon_def, delta);
+		}
+		fn_aux = warm_sym_addr("oplus_ufcs_gauge_update_work");
+		if (fn_aux && warm_scan_sub10(fn_aux, &g_ufcs_gw_nh) && g_ufcs_gw_nh > delta) {
+			g_ufcs_gw_def = g_ufcs_gw_nh - delta;
+			if (register_kprobe(&warm_ufcs_gw_kp) == 0) {
+				warm_ufcs_gw_ok = true;
+				pr_info("cvchg: warm ufcs_gw  @ %px (nh=%#x def=%#x)\n",
+					warm_ufcs_gw_kp.addr, g_ufcs_gw_nh, g_ufcs_gw_def);
+			}
+		}
+	} else {
+		pr_warn("cvchg: warm ufcs 跨版本指纹未匹配，跳过 UFCS WARM 钩子\n");
+	}
+
+	/* ---- PPS ---- */
+	fn_mon = warm_sym_addr("oplus_pps_monitor_work");
+	if (fn_mon && warm_scan_monitor_work(fn_mon, &g_pps_mon_nh, &g_pps_mon_def)) {
+		delta = g_pps_mon_nh - g_pps_mon_def;
+		if (register_kprobe(&warm_pps_mon_kp) == 0) {
+			warm_pps_mon_ok = true;
+			pr_info("cvchg: warm pps_mon  @ %px (nh=%#x def=%#x delta=%#x)\n",
+				warm_pps_mon_kp.addr, g_pps_mon_nh, g_pps_mon_def, delta);
+		}
+		fn_aux = warm_sym_addr("oplus_pps_charge_allow_check");
+		if (fn_aux && warm_scan_sub10(fn_aux, &g_pps_ac_nh) && g_pps_ac_nh > delta) {
+			g_pps_ac_def = g_pps_ac_nh - delta;
+			if (register_kprobe(&warm_pps_ac_kp) == 0) {
+				warm_pps_ac_ok = true;
+				pr_info("cvchg: warm pps_ac   @ %px (nh=%#x def=%#x)\n",
+					warm_pps_ac_kp.addr, g_pps_ac_nh, g_pps_ac_def);
+			}
+		}
+	} else {
+		pr_warn("cvchg: warm pps 跨版本指纹未匹配，跳过 PPS WARM 钩子\n");
+	}
+}
+
+/* ============================================================================
+ * 钩子 D：UFCS ADSP ufcs_power_ready 超时死锁自愈（pdo_hook，跨 C15~C17 零硬编码）
+ *
+ * 跨版本静态指纹（C15.126 ~ C17.101 + 实机共 8/8 验证零歧义）：
+ *   1) 函数内唯一一组连续双指令：mov w0, wzr (0x2A1F03E0) ; strb wzr, [xRn, #imm12]
+ *      -> 直接解析出 ready 基址寄存器 ready_rn（C15: x19, C16~C17: x24）与 ready_imm；
+ *   2) 函数内唯一一条 mov w0, #-1 (0x12800000) -> 超时/失败返回点 err_off（C15: +0x228, C16~C17: +0x1c8），
+ *      且该指令为纯立即数 ALU 指令，kprobe 单步最安全，此时 x19/x24 均为 callee-saved 且仍有效；
+ *   3) 唯一等待循环指纹：
+ *      [可选 -6/-5: ldrb wR, [xReadyRn, #exit_imm] ; cbnz wR]（C16~C17 为 +7，C15 无此字段）
+ *      -4/-3: ldrb wR, [xReadyRn, #ready_imm] ; cbnz wR（与步骤 1 交叉校验完全一致）
+ *      -2/-1: ldr  wR, [xOnlineRn, #online_off] ; cbz wR（解析 bcdev->usb_online 偏移）
+ *       0   : mov  w0, #0x14 (0x52800280，msleep(20))
+ * ==========================================================================*/
+#define PDO_SCAN_MAX_INSNS    512
+#define A64_MOV_W0_WZR        0x2A1F03E0u
+#define A64_MOV_W0_NEG1       0x12800000u
+#define A64_MOV_W0_20         0x52800280u
+
+static bool pdo_hook;
+module_param(pdo_hook, bool, 0644);
+MODULE_PARM_DESC(pdo_hook, "1 = recover bcdev->ufcs_power_ready after 740ms timeout (default 0)");
+
+static bool pdo_debug;
+module_param(pdo_debug, bool, 0644);
+MODULE_PARM_DESC(pdo_debug, "1 = verbose kmsg for pdo_hook");
+
+static bool pdo_kp_ok;
+static int g_pdo_err_off;
+static int g_pdo_ready_rn;
+static int g_pdo_ready_imm;
+static int g_pdo_online_rn;
+static int g_pdo_online_off;
+static bool g_pdo_has_exit;
+static int g_pdo_exit_imm;
+
+static atomic_t pdo_hits      = ATOMIC_INIT(0);
+static atomic_t pdo_recovered = ATOMIC_INIT(0);
+static atomic_t pdo_skipped   = ATOMIC_INIT(0);
+
+static inline bool a64_is_ldrb_uimm(u32 w)     { return (w & 0xFFC00000u) == 0x39400000u; }
+static inline bool a64_is_strb_wzr_uimm(u32 w) { return (w & 0xFFC0001Fu) == 0x3900001Fu; }
+static inline bool a64_is_cbz_w(u32 w)         { return (w & 0xFF000000u) == 0x34000000u; }
+static inline bool a64_is_cbnz_w(u32 w)        { return (w & 0xFF000000u) == 0x35000000u; }
+
+static bool pdo_scan_adsp_ufcs_pdo_set(unsigned long fn)
+{
+	int n_insns = warm_fn_insns(fn, PDO_SCAN_MAX_INSNS);
+	int strb_cnt = 0, err_cnt = 0, loop_cnt = 0;
+	int ready_rn = -1, ready_imm = -1;
+	int online_rn = -1, online_off = -1;
+	int err_off = -1;
+	bool has_exit = false;
+	int exit_imm = -1;
+	int i;
+
+	if (n_insns < 64)
+		return false;
+
+	for (i = 0; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+
+		if (i >= 1 && cv_rd32(fn + (unsigned long)(i - 1) * 4) == A64_MOV_W0_WZR &&
+		    a64_is_strb_wzr_uimm(w)) {
+			ready_rn = (int)a64_rn(w);
+			ready_imm = (int)a64_imm12(w);
+			strb_cnt++;
+		}
+		if (w == A64_MOV_W0_NEG1) {
+			err_off = i * 4;
+			err_cnt++;
+		}
+	}
+
+	if (strb_cnt != 1 || err_cnt != 1 || ready_rn < 19 || ready_rn > 28 || err_off <= 0)
+		return false;
+
+	for (i = 4; i < n_insns; i++) {
+		u32 w = cv_rd32(fn + (unsigned long)i * 4);
+		u32 w_cbz, w_ldr, w_rcbnz, w_rldrb;
+
+		if (w != A64_MOV_W0_20)
+			continue;
+		w_cbz   = cv_rd32(fn + (unsigned long)(i - 1) * 4);
+		w_ldr   = cv_rd32(fn + (unsigned long)(i - 2) * 4);
+		w_rcbnz = cv_rd32(fn + (unsigned long)(i - 3) * 4);
+		w_rldrb = cv_rd32(fn + (unsigned long)(i - 4) * 4);
+
+		if (!a64_is_cbz_w(w_cbz) || !a64_is_ldr_w(w_ldr) ||
+		    a64_rd(w_cbz) != a64_rd(w_ldr))
+			continue;
+		if (!a64_is_cbnz_w(w_rcbnz) || !a64_is_ldrb_uimm(w_rldrb) ||
+		    a64_rd(w_rcbnz) != a64_rd(w_rldrb))
+			continue;
+		if ((int)a64_rn(w_rldrb) != ready_rn || (int)a64_imm12(w_rldrb) != ready_imm)
+			continue;
+
+		online_rn = (int)a64_rn(w_ldr);
+		online_off = (int)(a64_imm12(w_ldr) * 4);
+		if (online_rn < 19 || online_rn > 28 || online_off < 0x100)
+			continue;
+
+		has_exit = false;
+		exit_imm = -1;
+		if (i >= 6) {
+			u32 w_ecbnz = cv_rd32(fn + (unsigned long)(i - 5) * 4);
+			u32 w_eldrb = cv_rd32(fn + (unsigned long)(i - 6) * 4);
+
+			if (a64_is_cbnz_w(w_ecbnz) && a64_is_ldrb_uimm(w_eldrb) &&
+			    a64_rd(w_ecbnz) == a64_rd(w_eldrb) &&
+			    (int)a64_rn(w_eldrb) == ready_rn) {
+				int ex = (int)a64_imm12(w_eldrb);
+
+				if (ex > ready_imm && ex - ready_imm <= 16) {
+					has_exit = true;
+					exit_imm = ex;
+				}
+			}
+		}
+		loop_cnt++;
+	}
+
+	if (loop_cnt != 1)
+		return false;
+
+	g_pdo_err_off    = err_off;
+	g_pdo_ready_rn   = ready_rn;
+	g_pdo_ready_imm  = ready_imm;
+	g_pdo_online_rn  = online_rn;
+	g_pdo_online_off = online_off;
+	g_pdo_has_exit   = has_exit;
+	g_pdo_exit_imm   = exit_imm;
+	return true;
+}
+
+static int pdo_err_pre(struct kprobe *kp, struct pt_regs *regs)
+{
+	unsigned long ready_base, online_base, ready_addr, online_addr, exit_addr;
+	u32 online_val = 0;
+	u8 ready_val = 1, exit_val = 0;
+	int rec;
+
+	if (!READ_ONCE(pdo_hook))
+		return 0;
+
+	atomic_inc(&pdo_hits);
+
+	ready_base  = (unsigned long)regs->regs[g_pdo_ready_rn];
+	online_base = (unsigned long)regs->regs[g_pdo_online_rn];
+	if (!kaddr_valid(ready_base) || !kaddr_valid(online_base) || (online_base & 3)) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	ready_addr  = ready_base + (unsigned long)g_pdo_ready_imm;
+	online_addr = online_base + (unsigned long)g_pdo_online_off;
+	if (!kaddr_valid(ready_addr) || !kaddr_valid(online_addr) || (online_addr & 3)) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	/* 仅在 USB 在线时恢复，绝不干扰拔线退出路径 */
+	online_val = puc_rd_u32((const void *)online_addr);
+	if (online_val == 0) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	/* 仅在 ufcs_power_ready 确为 0 时恢复（排除 battery_chg_write 失败路径，此时 ready==1）*/
+	puc_rd(&ready_val, (const void *)ready_addr, 1);
+	if (ready_val != 0) {
+		atomic_inc(&pdo_skipped);
+		return 0;
+	}
+
+	/* C16~C17：若已置 ufcs_exit_flag，绝不干扰正常退出 UFCS */
+	if (g_pdo_has_exit) {
+		exit_addr = ready_base + (unsigned long)g_pdo_exit_imm;
+		if (!kaddr_valid(exit_addr)) {
+			atomic_inc(&pdo_skipped);
+			return 0;
+		}
+		puc_rd(&exit_val, (const void *)exit_addr, 1);
+		if (exit_val != 0) {
+			atomic_inc(&pdo_skipped);
+			return 0;
+		}
+	}
+
+	WRITE_ONCE(*(u8 *)ready_addr, 1);
+	rec = atomic_inc_return(&pdo_recovered);
+	if (rec <= 10 || (rec % 10) == 0 || READ_ONCE(pdo_debug))
+		pr_info("cvchg: ufcs_power_ready timeout recovered (#%d, online=%u)\n",
+			rec, online_val);
+	return 0;
+}
+
+static struct kprobe pdo_err_kp = {
+	.pre_handler = pdo_err_pre,
+};
+
+static int pdo_stat_get(char *buf, const struct kernel_param *kp)
+{
+	int n = 0;
+
+	/* 格式：ok err_off ready_rn ready_imm online_off has_exit hits recovered skipped */
+	n += int_str(buf + n, pdo_kp_ok ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_err_off);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_ready_rn);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_ready_imm);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_online_off);
+	buf[n++] = ' ';
+	n += int_str(buf + n, g_pdo_has_exit ? 1 : 0);
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&pdo_hits));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&pdo_recovered));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&pdo_skipped));
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops pdo_stat_ops = { .get = pdo_stat_get };
+module_param_cb(pdo_stat, &pdo_stat_ops, NULL, 0444);
+MODULE_PARM_DESC(pdo_stat, "read: ok err_off ready_rn ready_imm online_off has_exit hits recovered skipped");
+
+static void __init pdo_init_hook(void)
+{
+	unsigned long fn = warm_sym_addr("oplus_chg_adsp_ufcs_pdo_set");
+	int ret;
+
+	if (!fn || !pdo_scan_adsp_ufcs_pdo_set(fn)) {
+		pr_warn("cvchg: pdo 跨版本指纹未匹配，跳过 ufcs_power_ready 自愈钩子\n");
+		return;
+	}
+	pdo_err_kp.symbol_name = NULL;
+	pdo_err_kp.offset = 0;
+	pdo_err_kp.addr = (kprobe_opcode_t *)(fn + (unsigned long)g_pdo_err_off);
+	ret = register_kprobe(&pdo_err_kp);
+	if (ret == 0) {
+		if ((u32)pdo_err_kp.opcode != A64_MOV_W0_NEG1) {
+			unregister_kprobe(&pdo_err_kp);
+			pr_warn("cvchg: pdo err opcode mismatch (%#x), unregistered\n",
+				(u32)pdo_err_kp.opcode);
+			return;
+		}
+		pdo_kp_ok = true;
+		pr_info("cvchg: pdo kprobe @ %px (+%#x, ready=x%d+%#x online=x%d+%#x exit=%d)\n",
+			pdo_err_kp.addr, g_pdo_err_off,
+			g_pdo_ready_rn, g_pdo_ready_imm,
+			g_pdo_online_rn, g_pdo_online_off,
+			g_pdo_has_exit ? g_pdo_exit_imm : -1);
+	} else {
+		pr_warn("cvchg: register_kprobe(pdo) -> %d\n", ret);
+	}
+}
+
+static int __init cvchg_init(void)
+{
+	int ret;
+
+	if (ladder_dup_delta < 0) {
+		pr_err("cvchg: ladder_dup_delta=%d 非法（不得为负），拒绝加载\n",
+		       ladder_dup_delta);
+		return -EINVAL;
+	}
+
+	/* 钩子 A：阶梯末档改写。先确定注入点（锚点自定位 / 手工 delta） */
+	if (ladder_dup_delta > 0) {
+		puc_kp.symbol_name = "puc_strategy_get_data";
+		puc_kp.offset = (unsigned int)ladder_dup_delta;
+		g_ladder_src = 2;
+		pr_warn("cvchg: 使用手工 delta %#x\n", ladder_dup_delta);
+	} else if (cv_resolve_puc() == 0 && g_puc_addr) {
+		puc_kp.symbol_name = NULL;
+		puc_kp.offset = 0;
+		puc_kp.addr = (kprobe_opcode_t *)g_puc_addr;
+	} else {
+		pr_err("cvchg: 跨版本锚点解析失败，puc 阶梯改写不启用（fail-closed）\n");
+		goto puc_skip;
+	}
+
+	ret = register_kprobe(&puc_kp);
+	if (!ret) {
+		puc_kp_ok = true;
+		if (!puc_entry_ok((u32)puc_kp.opcode))
+			puc_poison("entry prologue mismatch");
+		pr_info("cvchg: puc kprobe @ %px (src=%d desc_off=%#x, hook=%d vbat=%d)\n",
+			puc_kp.addr, g_ladder_src, g_desc_off, ladder_hook, ladder_vbat);
+	} else {
+		pr_warn("cvchg: register_kprobe(puc) -> %d\n", ret);
+	}
+puc_skip:;
+
+	/* 钩子 B：满充票拦截 */
+	ret = register_kprobe(&vote_kp);
+	if (!ret) {
+		vote_kp_ok = true;
+		pr_info("cvchg: vote kprobe @ %px (full_hook=%d)\n", vote_kp.addr, full_hook);
+	} else {
+		pr_warn("cvchg: register_kprobe(vote) -> %d (full_hook 不可用)\n", ret);
+	}
+
+	/* 钩子 C：WARM 温区 44.0->50.0℃ 运行期可逆改写（UFCS + PPS） */
+	warm_init_hooks();
+
+	/* 钩子 D：UFCS ADSP ufcs_power_ready 超时死锁自愈 */
+	pdo_init_hook();
+
+	/* 所有钩子都没挂上 -> 模块没有任何作用，拒绝加载（fail-safe） */
+	if (!puc_kp_ok && !vote_kp_ok && !warm_ufcs_mon_ok && !warm_pps_mon_ok && !pdo_kp_ok) {
+		pr_err("cvchg: 所有钩子都未注册成功，拒绝加载\n");
+		return -ENOENT;
+	}
+
+	pr_info("cvchg: ready (puc=%d vote=%d warm_ufcs=%d/%d warm_pps=%d/%d pdo=%d) —— 默认全关\n",
+		puc_kp_ok ? 1 : 0, vote_kp_ok ? 1 : 0,
+		warm_ufcs_mon_ok ? 1 : 0, warm_ufcs_gw_ok ? 1 : 0,
+		warm_pps_mon_ok ? 1 : 0, warm_pps_ac_ok ? 1 : 0,
+		pdo_kp_ok ? 1 : 0);
+	return 0;
+}
+
+static void __exit cvchg_exit(void)
+{
+	WRITE_ONCE(full_hook, false);
+	WRITE_ONCE(ladder_hook, 0);
+	WRITE_ONCE(warm_hook, 0);
+	WRITE_ONCE(pdo_hook, false);
+
+	/* 先反注册全部 kprobe，确保没有在途回调会在 restore 之后把改写值再写回去 */
+	if (pdo_kp_ok) {
+		unregister_kprobe(&pdo_err_kp);
+		pdo_kp_ok = false;
+	}
+	if (warm_ufcs_mon_ok) {
+		unregister_kprobe(&warm_ufcs_mon_kp);
+		warm_ufcs_mon_ok = false;
+	}
+	if (warm_ufcs_gw_ok) {
+		unregister_kprobe(&warm_ufcs_gw_kp);
+		warm_ufcs_gw_ok = false;
+	}
+	if (warm_pps_mon_ok) {
+		unregister_kprobe(&warm_pps_mon_kp);
+		warm_pps_mon_ok = false;
+	}
+	if (warm_pps_ac_ok) {
+		unregister_kprobe(&warm_pps_ac_kp);
+		warm_pps_ac_ok = false;
+	}
+	warm_restore_all();
+
+	if (puc_kp_ok) {
+		unregister_kprobe(&puc_kp);
+		puc_kp_ok = false;
+	}
+	puc_restore_all();
+
+	if (vote_kp_ok) {
+		unregister_kprobe(&vote_kp);
+		vote_kp_ok = false;
+	}
+	pr_info("cvchg: unloaded (full=%d/%d puc=%d/%d warm=%d/%d pdo=%d/%d)\n",
+		atomic_read(&full_seen), atomic_read(&full_blocked),
+		atomic_read(&puc_calls), atomic_read(&puc_patch),
+		atomic_read(&warm_calls), atomic_read(&warm_patched),
+		atomic_read(&pdo_hits), atomic_read(&pdo_recovered));
+}
+
+module_init(cvchg_init);
+module_exit(cvchg_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("OnePlus 13 CV charge helper: ladder rewrite + full-vote block + WARM 50C rewrite + UFCS PDO recovery");
