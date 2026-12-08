@@ -576,7 +576,17 @@ ht_hold_is_active() {
     return 1
 }
 
+# 实时开关：直接从 conf 读 ENABLE（缺省/非法一律视为开启，保证不会因配置损坏而"静默停止控充"）
+conf_enabled() {
+    local f=${CONF:-$MODDIR/cvchg.conf} v=""
+    [ -f "$f" ] || return 0
+    v=$(sed -n 's/^[[:space:]]*ENABLE[[:space:]]*=[[:space:]]*\([01]\)[[:space:]]*$/\1/p' "$f" 2>/dev/null | tail -1)
+    [ "$v" = "0" ] && return 1
+    return 0
+}
+
 conf_set_defaults() {
+    ENABLE=1
     THERMAL_TARGET=450
     DERATE_FLOOR_MA=910
     SHELL_TEMP_INJECT=0
@@ -631,7 +641,7 @@ conf_set_var() {
     _conf_err_code=""
     _conf_err_detail=""
     case "$k" in
-        UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE|SHELL_TEMP_INJECT|BYPASS_FORCE_BUCK)
+        ENABLE|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|TIMER_RESET_ENABLE|FULL_HOOK_ENABLE|LADDER_HOOK_ENABLE|SHELL_TEMP_INJECT|BYPASS_FORCE_BUCK)
             case "$v" in
                 0) eval "$k=0"; return 0 ;;
                 1) eval "$k=1"; return 0 ;;
@@ -732,6 +742,10 @@ conf_parse_file() {
 conf_validate_vars() {
     _conf_err_code=""
     _conf_err_detail=""
+    case "$ENABLE" in
+        0|1) ;;
+        *) _conf_err_code=invalid_value; _conf_err_detail=ENABLE; return 1 ;;
+    esac
     case "$UFCS_ENABLE" in
         0|1) ;;
         *) _conf_err_code=invalid_value; _conf_err_detail=UFCS_ENABLE; return 1 ;;
@@ -1021,6 +1035,7 @@ conf_write_default() {
 # 协议开关（UFCS_ENABLE / VOOC_ENABLE / PPS_ENABLE）切换后需物理重新拔插充电器生效，三者不可全关。
 
 THERMAL_TARGET=450
+ENABLE=1
 UFCS_ENABLE=1
 VOOC_ENABLE=1
 PPS_ENABLE=1

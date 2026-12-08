@@ -309,7 +309,20 @@ fi
 export MODDIR
 export LOG_DIR="$LOGDIR"
 export CONF="$MODDIR/cvchg.conf"
+_sw_off=0
 while true; do
+    # 实时开关（WebUI / KernelSU 操作按钮）：关闭时待机、不接管，开关打开后 15s 内自动恢复
+    if ! conf_enabled; then
+        if [ "$_sw_off" != "1" ]; then
+            _sw_off=1
+            echo "[$(log_ts)] REALTIME_SWITCH off -> 待机（不接管，等开关打开）" >> "$LOG"
+            service_clear_hooks
+            kill_module_procs children "$MODDIR" 2>/dev/null || true
+        fi
+        sleep 15
+        continue
+    fi
+    _sw_off=0
     if cvchg_is_running; then
         echo "[$(log_ts)] cvchg already running -> skip wait & pre-start clear" >> "$LOG"
         sleep 60

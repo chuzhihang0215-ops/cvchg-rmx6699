@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # =============================================================================
-# cvchg.sh v1.24.5 — 一加13 PJZ110 / realme RMX6699 非 SVOOC 多协议用户态恒压控制器（本机适配版）
+# cvchg.sh v1.26.0-rmx6699 — 一加13 PJZ110 / realme RMX6699 非 SVOOC 多协议用户态恒压控制器（本机适配版）
 #   - 接管协议：UFCS(15) / PPS(8) 恒压控流 + 滑动窗口闭环温控；SVOOC(14) 旁路交还原厂。
 #   - 本机适配：阈值改为单芯口径自适应（首次开机按原厂 fv_mv 校准），整包电压自动折算。
 #   - 系统旁路让渡：检测到 ColorOS 旁路充电（/sys/class/oplus_chg/common/plc status=3/4）时，
@@ -1330,7 +1330,7 @@ if ! check_nodes; then
     log "NODE_CHECK failed -> exit"
     exit 1
 fi
-log "cvchg v1.24.5 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE bypass_buck=$BYPASS_FORCE_BUCK ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
+log "cvchg v1.26.0-rmx6699 start DRY_RUN=$DRY_RUN thermal_tgt=$THERMAL_TARGET floor=$DERATE_FLOOR_MA setpoint=$SETPOINT pps_sp=$PPS_SETPOINT fv=$FV_TARGET red=$HARD_RED failsafe=$FAILSAFE hold=$FAILSAFE_HOLD_TICKS max_temp=$ENGAGE_MAX_TEMP resume_temp=$ENGAGE_RESUME_TEMP cv_soc=$SOC_CV_ONLY cv_vbat=$VBAT_CV_ONLY ufcs=$UFCS_ENABLE vooc=$VOOC_ENABLE pps=$PPS_ENABLE bypass_buck=$BYPASS_FORCE_BUCK ladder=$LADDER_HOOK_ENABLE/+${LADDER_MV_MARGIN}mv full_hook=$FULL_HOOK_ENABLE cap_max=$CAP_MAX pps_cap=$PPS_CAP_MAX div=$VOTABLE_DIV"
 echo "epoch,soc,vbat_mv,ibat_ma,temp01,vbus_mv,chgtype,target_ma,note" > "$LOGCSV"
 csv "$(date +%s.%N),init,,,,,,,,start"
 _init_temp=""

@@ -87,13 +87,13 @@ KT=/path/to/kernel_tree ./src/build.sh --pack   # 需要该树的 Module.symvers
 
 ### 2.4 文案与 WebUI
 
-- `module.prop`：`v1.25.0-rmx6699` / `versionCode=100`（覆盖升级会保留 `cvchg.conf` 与 `logs/`）。
+- `module.prop`：`v1.26.0-rmx6699` / `versionCode=110`（覆盖升级会保留 `cvchg.conf` 与 `logs/`）。
 - `customize.sh`：安装时打印检测到的机型与内核，非适配机型号给出警告。
 - `webroot/`：副标题 `PJZ110 → RMX6699`，默认值同步到新基线，基线说明改为"按原厂满充电压自动校准"。
 
 ## 3. 安装与验证
 
-1. KernelSU 里刷入 `cvchg-v1.25.0-rmx6699.zip` 并重启；
+1. KernelSU 里刷入 `cvchg-v1.26.0-rmx6699.zip` 并重启；
 2. 插上支持 UFCS 或 PPS 的充电器，等 1~2 分钟；
 3. 打开模块 WebUI（或 `cat /data/adb/modules/cvchg/logs/cvchg.log`）确认：
    - `DEVICE profile=realme_rmx6699 model=RMX6699 …`、`DEVICE_CHECK_OK`
@@ -165,3 +165,34 @@ CALIB profile=realme_rmx6699 fv=4470 setpoint=4530 pps=4520 wanderr=4470 stop=45
 （仍是 `+60 mV`，与上游 `4500 → 4560` 同一量级，且低于上游 4575 的红线）。
 
 另外，模块里 8 个 shell 脚本都在设备自带 `MIRBSD KSH R59` 下过了 `sh -n` 语法检查。
+
+## 6. 实时接管开关（v1.26.0 新增）
+
+**目的**：不用卸载模块、不用重启、不用重新拔插，随手就能把接管停掉或恢复。
+
+| 入口 | 说明 |
+|---|---|
+| WebUI 总览页顶部「实时接管开关」 | 大卡片 + 开关，关闭/开启立刻生效，状态徽标显示「已开启 / 已关闭」 |
+| KernelSU 模块页「操作」按钮（`action.sh`） | 一键翻转，直接弹结果；适合不想开 WebUI 时用 |
+| `cvchg.conf` 的 `ENABLE` | 底层持久化字段（`0/1`），手改也生效 |
+
+**关闭（`ENABLE=0`）时发生什么**
+
+1. `webui.sh set_enable 0` 先写 `cvchg.conf`，再由 `stop_services_only` + `do_clear_kernel_hooks`：
+   杀 `cvchg.sh` / `charger_wait` / `service.sh`，清 4 个内核钩子，清壳温注入，释放全部 9 个强控 votable 与 3 个交接节点；
+2. 守护进程即使被外部拉起，进主循环第一件事就是读 `conf_enabled`，为 0 就待机（每 15s 复查一次），
+   **插着电也不会再接管**；
+3. 高温锁存/FAILSAFE 状态文件一并清掉，避免下次开启时被旧状态卡住。
+
+**开启（`ENABLE=1`）时发生什么**
+
+`kill_module_procs all` 清场后重新拉起 `service.sh`：若此刻正插着电，守护直接跳过 `charger_wait` 进入
+`cvchg.sh`（沿用上游"已插电不再等插入沿"的逻辑），所以**不需要重插**；没插电就照常等插入。
+
+**实现要点**
+
+- `lib/common.sh`：新增 `ENABLE` 默认值/校验（布尔组）、`conf_write_default` 同步、`conf_enabled()` 直读 conf；
+- `bin/webui.sh`：新增 `set_enable 0|1` 子命令，`status` 增加 `CFG_ENABLE`；
+- `service.sh`：主循环开头按 `ENABLE` 待机/恢复；
+- `webroot/`：总览页新增开关卡片，`app.js` 绑定 `set_enable` 并在失败时回滚 UI；
+- `action.sh`：KernelSU「操作」按钮，`customize.sh` 里补 0755 权限。

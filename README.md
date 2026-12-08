@@ -1,11 +1,11 @@
 # 多协议恒压充电控制模块 `cvchg`（一加 13 PJZ110 上游 · realme RMX6699 适配）
 
-适用设备：realme `RMX6699`（ColorOS 17 / Android 17 / 内核 `6.6.118-android15-8` / KernelSU），当前版本 `v1.25.0-rmx6699`（`versionCode=100`）。
+适用设备：realme `RMX6699`（ColorOS 17 / Android 17 / 内核 `6.6.118-android15-8` / KernelSU），当前版本 `v1.26.0-rmx6699`（`versionCode=110`）。
 上游目标仍是一加 13（`PJZ110` / ColorOS C15–C17），本分支在保留全部充电逻辑的前提下做了三处适配：
 机型档案与平台自检（`lib/device.sh`）、按原厂满充电压自动校准阈值、`cvchg.ko` 的 vermagic 对齐本机内核。
 
 > 适配细节、实测环境与验证步骤见：[docs/ADAPT-rmx6699.md](docs/ADAPT-rmx6699.md)
-> 模块使用、完整 44 项配置说明与操作指南见：[产物/cvchg/README.md](产物/cvchg/README.md)
+> 模块使用、完整 46 项配置说明与操作指南见：[产物/cvchg/README.md](产物/cvchg/README.md)
 
 不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件：通过 **用户态 `/proc/oplus-votable` 恒压与闭环温控控制器 + 运行期可逆内核辅助模块 `cvchg.ko`**，在运行期接管 **UFCS（`15`）与 PPS（`8`）**；**SVOOC（`14`）与 PD（`6`）旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 50.0°C` 高温退回时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
 
@@ -23,14 +23,14 @@
 │   └── build.sh                唯一编译与打包入口
 ├── 产物/
 │   ├── cvchg/                  KernelSU / Magisk 模块根目录
-│   │   ├── module.prop         模块元信息（v1.24.5 / versionCode=90）
+│   │   ├── module.prop         模块元信息（v1.26.0-rmx6699 / versionCode=110）
 │   │   ├── customize.sh        安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
 │   │   ├── service.sh          开机自启守护（进程表+锁双防双开、日志轮转、charger_wait -> cvchg.sh）
 │   │   ├── post-fs-data.sh     启动早期清理残留实例、强控节点、锁与瞬态状态文件
 │   │   ├── uninstall.sh        停服、清钩子、还原壳温、rmmod cvchg、释放全部节点
-│   │   ├── cvchg.conf          默认配置文件（44 项）
+│   │   ├── cvchg.conf          默认配置文件（46 项）
 │   │   ├── README.md           模块侧配置与使用文档
-│   │   ├── lib/common.sh       公共库（9+3 votable、.conf.lock、壳温注入、功率封顶、44 项校验/原子写）
+│   │   ├── lib/common.sh       公共库（9+3 votable、.conf.lock、壳温注入、功率封顶、46 项校验/原子写）
 │   │   ├── bin/
 │   │   │   ├── charger_wait    预编译插电监听二进制（0755）
 │   │   │   ├── cvchg.ko        预编译内核辅助模块（0644）
@@ -111,7 +111,7 @@
 
 - **零轮询插电等待（[src/charger_wait.c](src/charger_wait.c)）**：裸 `svc #0` 系统调用的静态 aarch64 二进制，绑定 `NETLINK_KOBJECT_UEVENT` 并复核 `/sys/class/power_supply/usb/online`；未插电时阻塞在 `recvfrom()` 上几乎零 CPU 占用（已移除轮询型 `watchdog.sh`）。
 - **守护与生命周期（`service.sh` / `post-fs-data.sh` / `uninstall.sh` / `customize.sh`）**：进程表互斥 + 原子 `.service.lock` 双防双实例（绝不清活跃实例节点）；`cvchg.log` 按 512KB 轮转并保留 3 份；`.csv`/`.csv.gz` 会话曲线永久保留；覆盖升级自动保留 `cvchg.conf` 与 `logs/`；卸载时自动停服、清钩子、还原壳温、`rmmod cvchg` 并释放全部节点。
-- **公共库与 WebUI（`lib/common.sh` / `bin/webui.sh` / `webroot/`）**：收敛 9 个活动 votable + 3 个交接防御节点、`.conf.lock` 互斥锁、`shell_back` 壳温注入与 44 项配置校验；MIUIX 三页 WebUI（总览、调参、诊断）支持增量保存、壳温注入开关与自定义温限卡片、钩子实时状态徽标、充电曲线降采样可视化与会话记录管理。
+- **公共库与 WebUI（`lib/common.sh` / `bin/webui.sh` / `webroot/`）**：收敛 9 个活动 votable + 3 个交接防御节点、`.conf.lock` 互斥锁、`shell_back` 壳温注入与 46 项配置校验；MIUIX 三页 WebUI（总览、调参、诊断）支持增量保存、壳温注入开关与自定义温限卡片、钩子实时状态徽标、充电曲线降采样可视化与会话记录管理。
 
 ---
 
@@ -120,6 +120,7 @@
 1. 直接使用仓库内已打包或通过 `./src/build.sh --all --pack`（或 `--pack-only`）生成的 `产物/cvchg-<version>.zip`。
 2. 在 KernelSU / Magisk 管理器中刷入 zip 并重启设备；覆盖升级会自动保留既有 `cvchg.conf` 与 `logs/`。
 3. 在模块 WebUI 中调整参数并查看实时状态与历史曲线；详细配置表见 [产物/cvchg/README.md](产物/cvchg/README.md)。
+4. **实时开关**：WebUI 总览页顶部「实时接管开关」，或 KernelSU 模块页「操作」按钮，可随时停/启接管——关闭立即交还原厂，开启插着电即刻恢复，全程不用重启或重插。
 
 ---
 

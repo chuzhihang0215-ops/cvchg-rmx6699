@@ -1,6 +1,6 @@
 # 恒压充电控制模块 `cvchg`（KernelSU / Magisk）
 
-- **当前版本**：`v1.25.0-rmx6699`（`versionCode=100`）
+- **当前版本**：`v1.26.0-rmx6699`（`versionCode=110`）
 - **适用环境**：realme `RMX6699`（ColorOS 17 / Android 17 / 内核 `6.6.118-android15-8`）+ KernelSU；上游一加 13（`PJZ110`）同样可用
 - **本机适配**：首次开机按原厂 `fv_mv` 自动校准恒压阈值，平台自检不通过则不接管；详见 [../../docs/ADAPT-rmx6699.md](../../docs/ADAPT-rmx6699.md)
 - **实机验证**：在 RMX6699 上 `insmod cvchg.ko` 返回 0，puc/vote/warm/pdo 四个钩子全部 ready，`rmmod` 无残留
@@ -42,14 +42,15 @@
 
 ```text
 cvchg/
-├── module.prop         # 模块元信息（v1.24.5 / versionCode=90）
+├── module.prop         # 模块元信息（v1.26.0-rmx6699 / versionCode=110）
+├── action.sh           # KernelSU 模块「操作」按钮：一键切换实时接管开关
 ├── customize.sh        # 安装权限设置；覆盖升级保留 cvchg.conf 与 logs/
 ├── service.sh          # 开机自启守护（进程表+锁双防双开、日志轮转、charger_wait -> cvchg.sh）
 ├── post-fs-data.sh     # 启动早期清理残留实例、强控节点、锁与瞬态状态文件
 ├── uninstall.sh        # 停服、清钩子、还原壳温、rmmod cvchg、释放全部节点
-├── cvchg.conf          # 主配置文件（45 项）
+├── cvchg.conf          # 主配置文件（46 项）
 ├── README.md           # 本文档
-├── lib/common.sh       # 公共库（9+3 votable、.conf.lock、壳温注入、旁路强制 Buck、功率封顶、45 项校验/原子写）
+├── lib/common.sh       # 公共库（9+3 votable、.conf.lock、壳温注入、旁路强制 Buck、功率封顶、46 项校验/原子写）
 ├── bin/
 │   ├── charger_wait    # Netlink uevent 零轮询阻塞监听插电
 │   ├── cvchg.ko        # 内核辅助模块（vote + puc_strategy_get_data + warm_hook + pdo_hook kprobe）
@@ -60,7 +61,7 @@ cvchg/
 
 ---
 
-## 配置说明（`cvchg.conf`，共 45 项）
+## 配置说明（`cvchg.conf`，共 46 项）
 
 通过 WebUI 保存采用**增量写入**（只写入实际变更的键），一般 1–2 秒内由运行中的 `cvchg.sh` 热重载生效；三协议开关需物理重新拔插生效。
 
@@ -68,6 +69,7 @@ cvchg/
 
 | 分组 | 键名 | 默认值 | 校验范围与约束 |
 |---|---|---:|---|
+| 实时开关 | `ENABLE` | `1` | `0` / `1`（`0`=立即停止接管并交还原厂，插电也不再接管；`1`=恢复，插电即刻生效） |
 | 协议开关 | `UFCS_ENABLE` | `1` | `0` / `1`（与下两项不可同时为 `0`，拔插生效） |
 | 协议开关 | `VOOC_ENABLE` | `1` | `0` / `1`（`1` 时 SVOOC 交还原厂；`0` 禁用 SVOOC） |
 | 协议开关 | `PPS_ENABLE` | `1` | `0` / `1`（三协议不可全关） |
@@ -116,7 +118,8 @@ cvchg/
 
 ## 安装、日志与 WebUI 操作
 
-1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-v1.24.5.zip` 并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（自动清理旧瞬态锁与状态文件）。
+0. **实时开关**：WebUI 总览页顶部「实时接管开关」，或 KernelSU 模块页的「操作」按钮，可随时停/启接管；状态写入 `cvchg.conf` 的 `ENABLE`，重启后保持。
+1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-v1.26.0-rmx6699.zip` 并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（自动清理旧瞬态锁与状态文件）。
 2. **日志与历史记录**：
    - 运行日志：`/data/adb/modules/cvchg/logs/cvchg.log`（超过 512KB 自动轮转，固定保留 3 份：`cvchg.log`、`.1`、`.2`）。
    - 会话记录：`logs/cvchg-run-<epoch>.csv`（历史会话自动压缩为 `.csv.gz` 并**永久保留**，不会自动删除；可在 WebUI 总览卡片、会话列表或详情弹窗中手动删除，正在写入的当前会话受保护禁止误删）。
@@ -128,6 +131,7 @@ cvchg/
 
 ## 近期版本演进
 
+- **`v1.26.0-rmx6699`（`versionCode=110`）**：新增实时接管开关 `ENABLE`——WebUI 总览页顶部总开关 + KernelSU 模块「操作」按钮（`action.sh`），关闭后立即停控制器/清钩子/释放 votable 交还原厂（插电也不再接管），打开后无需重启或重插即刻恢复；守护进程按 `ENABLE` 待机/恢复，状态持久化。
 - **`v1.24.5`（`versionCode=90`）**：① 修复 `clear_all_forces()` 与 `set_disable_node()` 盲写 `0 > force_active` 触发内核 `votable_force_active_write` 40+ 次冗余回调风暴的缺陷（改为先读后写脏检查幂等，干净节点零写入、零回调）；② `cvchg.sh` 启动期预检 `plc_bypass_active`，插电时已开启旁路直接进入 `plc_hold=1` 不再闪烁 `WARM_HOOK`/`SHELL_INJECT`；③ 新增可选配置 `BYPASS_FORCE_BUCK`（默认 `0`）及 WebUI「系统旁路供电增强」开关卡片，跨 C15–C17 提前同步 `/proc/oplus-votable/PLC_FORCE_BUCK`（仅在系统旁路入口 `oplus_plc_protocol_enable` 读取、不影响正常快充），解决第三方 UFCS/PPS 在 ≤95% 电量下被原厂拉入 CP 策略继续慢充不归零的问题。
 - **`v1.24.4`（`versionCode=89`）**：修复 UFCS / PPS 接管期强锁 `UFCS_CURR` / `PPS_CURR`（`force_active=1`）覆盖内核 `PLC_VOTER` 导致 ColorOS 系统自带/游戏助手旁路充电失效的问题——① `lib/common.sh` 新增零 fork `/sys/class/oplus_chg/common/plc` 读取与 `WIRED_CHARGING_DISABLE/PLC_VOTER` 回退检测，并优化 `mmi_restore()` 仅在非 `1` 时写入以减少冗余内核 `MmiChgInfo` 上报；② `cvchg.sh` 在 `FAILSAFE` / 高温保护之后、钩子同步与 `ENGAGE` / `TIMER_RESET` / `BUS_DROP` 之前新增 `plc_hold` 旁路让渡状态机（检测到 `status=3/4` 立即释放全部强控节点/钩子/壳温注入交还原厂，兼容 180s Watchdog `status=5 -> 3` 续期防抖，退出旁路后平滑恢复接管）；③ WebUI（`webui.sh` / `app.js`）补齐 `bypass` 状态徽标、钩子让渡提示与横幅通知。
 - **`v1.24.3`（`versionCode=88`）**：新增跨 C15–C17 零硬编码 `pdo_hook`（UFCS ADSP `ufcs_power_ready` 超时竞态自愈）与用户态 50 mA 量化去重；修复多 `service.sh` 并发实例互相清票导致掉 5V；新增可选 `shell_back` 壳温注入开关与 WebUI 控制卡片。

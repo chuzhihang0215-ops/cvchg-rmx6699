@@ -475,6 +475,7 @@ EOF
     echo "CFG_BYPASS_FORCE_BUCK=$BYPASS_FORCE_BUCK"
     echo "CFG_ENGAGE_MAX_TEMP=$ENGAGE_MAX_TEMP"
     echo "CFG_ENGAGE_RESUME_TEMP=$ENGAGE_RESUME_TEMP"
+    echo "CFG_ENABLE=$ENABLE"
     echo "CFG_UFCS_ENABLE=$UFCS_ENABLE"
     echo "CFG_VOOC_ENABLE=$VOOC_ENABLE"
     echo "CFG_PPS_ENABLE=$PPS_ENABLE"
@@ -852,6 +853,47 @@ cmd_restart_service() {
     printf 'RESULT=ok\nCODE=ok\n'
 }
 
+cmd_set_enable() {
+    local v=$1
+    case "$v" in
+        0|1) ;;
+        *) printf 'RESULT=err\nCODE=invalid_arg\nERR=invalid_arg\n'; return 1 ;;
+    esac
+    webui_lock_acquire || { printf 'RESULT=err\nCODE=lock_busy\nERR=lock_busy\n'; return 1; }
+
+    conf_parse_file "$CONF"
+    if ! conf_set_var ENABLE "$v" || ! conf_validate_vars; then
+        webui_lock_release
+        printf 'RESULT=err\nCODE=invalid_value\nERR=invalid_value\nDETAIL=ENABLE\n'
+        return 1
+    fi
+    if ! conf_update_keys "ENABLE=$v"; then
+        webui_lock_release
+        printf 'RESULT=err\nCODE=write_failed\nERR=write_failed\n'
+        return 1
+    fi
+
+    if [ "$v" = "0" ]; then
+        # 立即交还原厂：停控制器/守护/插电监听，清钩子与壳温注入，释放全部强控节点
+        stop_services_only
+        do_clear_kernel_hooks
+        ht_hold_clear
+        rm -f "$THERMALFILE" "$STATEFILE" 2>/dev/null || true
+        [ -f "$LOGFILE" ] && echo "[$(log_ts)] REALTIME_SWITCH off -> 已停止接管并交还原厂（插电也不再接管）" >> "$LOGFILE" 2>/dev/null
+        webui_lock_release
+        printf 'RESULT=ok\nCODE=ok\nENABLE=0\n'
+        return 0
+    fi
+
+    # 立即恢复：重启守护进程；若此刻正插着电，守护会立刻拉起控制器，无需拔插/重启
+    [ -f "$LOGFILE" ] && echo "[$(log_ts)] REALTIME_SWITCH on -> 恢复接管" >> "$LOGFILE" 2>/dev/null
+    kill_module_procs all "$MODDIR" 2>/dev/null || true
+    setsid sh "$MODDIR/service.sh" >/dev/null 2>&1 < /dev/null &
+    sleep 1
+    webui_lock_release
+    printf 'RESULT=ok\nCODE=ok\nENABLE=1\n'
+}
+
 cmd_set_hook() {
     local param=$1 val=$2 node
     case "$param" in
@@ -1111,6 +1153,7 @@ case "$sub" in
     stop_and_clear)  cmd_stop_and_clear ;;
     clear_forces)    cmd_clear_forces ;;
     restart_service) cmd_restart_service ;;
+    set_enable)      cmd_set_enable "$1" ;;
     set_hook)        cmd_set_hook "$1" "$2" ;;
     logs)            cmd_logs "$1" ;;
     csv_read)        cmd_csv_read "$1" ;;

@@ -4,6 +4,7 @@ _ver=$(awk -F= '$1=="version"{print $2; exit}' "$MODPATH/module.prop" 2>/dev/nul
 [ -n "$_ver" ] || _ver="cvchg"
 ui_print "- 恒压充电模块 ${_ver} UFCS、PPS 多协议恒压充电加速（realme RMX6699 / ColorOS 17 适配版）"
 ui_print "- 支持 UFCS、PPS 协议自适应功率恒压充电加速，智能温控，充电协议控制，充电曲线记录"
+ui_print "- 新增实时开关：WebUI 总览页可一键停/启接管（或 KernelSU 模块「操作」按钮），即时生效"
 
 _dev_model=$(getprop ro.product.model 2>/dev/null | tr -d '\r ')
 _dev_krel=$(awk '{print $3; exit}' /proc/version 2>/dev/null)
@@ -45,5 +46,6 @@ set_perm_recursive "$MODPATH/bin" 0 0 0755 0755
 [ -d "$MODPATH/webroot" ] && set_perm_recursive "$MODPATH/webroot" 0 0 0755 0644
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+[ -f "$MODPATH/action.sh" ] && set_perm "$MODPATH/action.sh" 0 0 0755
 [ -f "$MODPATH/uninstall.sh" ] && set_perm "$MODPATH/uninstall.sh" 0 0 0755
 set_perm "$MODPATH/cvchg.conf" 0 0 0644

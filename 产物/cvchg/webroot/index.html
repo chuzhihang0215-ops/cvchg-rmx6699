@@ -61,6 +61,26 @@
     <div class="mx-swipe" id="mxSwipe">
     <div class="mx-swipe__track" id="mxTrack" style="--mx-tab-count:3">
 <main class="tab-panel active" id="tab-overview">
+      <section class="miuix-card" id="masterCard">
+        <div class="card-head">
+          <div>
+            <h2>实时接管开关</h2>
+            <p>关闭后立刻释放全部强控节点并停掉控制器，插电也不再接管；打开后无需重启或重插，马上恢复</p>
+          </div>
+          <span class="badge" id="masterBadge">—</span>
+        </div>
+        <div class="miuix-row compact">
+          <div class="row-text">
+            <div class="row-title-line">
+              <b>模块接管 (ENABLE)</b>
+              <small class="node-pill" id="masterPill">—</small>
+            </div>
+            <span id="masterHint">状态持久化，重启后保持；KernelSU 模块「操作」按钮可直接切换</span>
+          </div>
+          <button class="miuix-switch" id="masterSwitch" type="button" role="switch" aria-checked="true"><span></span></button>
+        </div>
+      </section>
+
       <section class="miuix-card hero-card">
         <div class="hero-top">
           <div class="hero-metric">

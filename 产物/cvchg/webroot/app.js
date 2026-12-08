@@ -632,7 +632,20 @@
     }
   }
 
+  function renderMasterSwitch(d) {
+    var on = d.CFG_ENABLE !== "0";
+    setSwitch("masterSwitch", on);
+    var badge = $("masterBadge");
+    if (badge) badge.textContent = on ? "已开启" : "已关闭";
+    var pill = $("masterPill");
+    if (pill) {
+      var phase = d.CTL_PHASE || "";
+      pill.textContent = !on ? "交还原厂" : ((!phase || phase === "stopped") ? "待机" : "接管中");
+    }
+  }
+
   function renderStatus(d) {
+    d.CFG_ENABLE = d.CFG_ENABLE === "0" ? "0" : "1";
     d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
     d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
     d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
@@ -645,6 +658,7 @@
 
     state.status = d;
     $("verText").textContent = d.MOD_VERSION || "—";
+    renderMasterSwitch(d);
 
     var ph = PHASE_MAP[d.CTL_PHASE] || { text: d.CTL_PHASE || "未知", cls: "offline" };
     var pill = $("phasePill");
@@ -2225,6 +2239,26 @@
             setSwitch("timerResetSwitch", prevVal === "1");
           }
         });
+      });
+    });
+
+    onEl("masterSwitch", "click", function () {
+      enqueueMutation(async function () {
+        if (!state.status) return;
+        var prev = state.status.CFG_ENABLE === "0" ? "0" : "1";
+        var next = prev === "1" ? "0" : "1";
+        setSwitch("masterSwitch", next === "1");
+        state.status.CFG_ENABLE = next;
+        var res = await execAsync(sh("set_enable " + next));
+        var kv = parseKV(res.out);
+        if (!isCmdOk(res, kv)) {
+          state.status.CFG_ENABLE = prev;
+          setSwitch("masterSwitch", prev === "1");
+          toast(formatCmdError(res, kv, "切换失败"));
+          return;
+        }
+        toast(next === "1" ? "已开启接管（插电即刻生效）" : "已关闭接管，立即交还原厂");
+        await loadStatus(true);
       });
     });
 
